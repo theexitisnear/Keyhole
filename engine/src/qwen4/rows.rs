@@ -770,6 +770,29 @@ impl Qwen4 {
         before
     }
 
+    /// Fetches embeddings and n-grams for a coalesced multi-slot PP chunk in one parallel batch.
+    pub(super) fn rows_multislot_pp(&mut self, all_tokens: &[u32], all_grams: &[Gram]) -> io::Result<(Vec<f32>, Vec<f32>)> {
+        let d = self.d;
+        let len = self.embed_len();
+        let mut embeddings = Vec::with_capacity(all_tokens.len() * d);
+        if self.table.is_empty() && std::env::var_os("KEYHOLE_TABLE").is_some_and(|v| v == "1") {
+            self.table = self.embed_table()?;
+        }
+        if self.table.is_empty() {
+            let asks: Vec<_> = all_tokens.iter().map(|&t| (self.embedding + t as u64 * len as u64, len)).collect();
+            self.row_reads.start(&asks);
+            self.row_reads.finish()?.chunks_exact(len).for_each(|row| embeddings.extend(self.embed_row(row)));
+        } else {
+            for &t in all_tokens {
+                embeddings.extend(self.embed_row(&self.table[t as usize * len..][..len]));
+            }
+        }
+        *self.ngram_reader().ahead.lock().unwrap() = None;
+        self.ngram_reader().ask(&self.ngram, all_grams, false);
+        let ngram = self.rows_take()?;
+        Ok((embeddings, ngram))
+    }
+
     /// Fetches embeddings for `tokens` (one per active slot) and kicks off ALL `N` slots'
     /// n-gram reads in a single parallel batch (using each slot's own `befores[i]`) without
     /// waiting for them, so `cpu_part` overlaps them behind layer 0 (`hist.0 == 1`).

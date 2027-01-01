@@ -46,6 +46,10 @@ pub(super) struct MsSpec {
     pub(super) prep: usize,
     pub(super) attend_scores: [usize; 2],
     pub(super) attend_class: [usize; 2],
+    pub(super) attend_group: usize,
+    pub(super) attend_group_src: String,
+    pub(super) skip_pp: Vec<usize>,
+    pub(super) made: usize,
     pub(super) score_row: usize,
     pub(super) blocks: usize,
     pub(super) heads: usize,
@@ -64,16 +68,30 @@ pub(super) struct MsSpec {
     pub(super) attend_class_src: String,
 }
 
-/// Per-layer replacement job lists for multi-slot TG (`B = N`).
+/// How a job in `MsLayer` determines its dispatch count:
+/// - `Batch`: uses `chosen_by(S)` (enables `READ16` / `MMA` kernels for dense projections)
+/// - `Token`: uses raw `S` (for multi-slot token-indexed `_pp` kernels so workgroup count is exact)
+/// - `Slot`: uses `K` (number of active agents in the coalesced batch)
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum MsDispatch {
+    Batch,
+    Token,
+    Slot,
+}
+
+/// Per-layer replacement job lists for multi-slot TG (`B = N`) and coalesced PP (`S = sum(L_a)`).
 pub(super) struct MsLayer {
-    pub(super) mixer: Vec<(Job, bool)>, // (job, slot_y_dispatch)
-    pub(super) rest: Vec<(Job, bool)>,  // (job, slot_y_dispatch)
+    pub(super) mixer: Vec<(Job, bool)>,            // TG: (job, slot_y_dispatch)
+    pub(super) rest: Vec<(Job, bool)>,             // TG: (job, slot_y_dispatch)
+    pub(super) pp_mixer: Vec<(Job, MsDispatch)>,   // PP
+    pub(super) pp_rest: Vec<(Job, MsDispatch)>,    // PP
 }
 
 pub(super) struct MultiSlot {
     pub(super) n_slots: usize,
     pub(super) slots: Vec<SlotState>,
     pub(super) meta_buf: Buffer,
+    pub(super) pp_meta_buf: Buffer,
     pub(super) segs_buf: Buffer,
     pub(super) spans_buf: Buffer,
     pub(super) dn_states: Vec<Buffer>,   // [30 linear layers]: each [n_slots][values][dk][dk]
@@ -90,6 +108,10 @@ pub(super) struct MultiSlot {
     pub(super) prof_n: usize,
     /// Pre-encoded command buffer for lockstep `count` (reused via a maker thread during `cpu_part`).
     pub(super) ahead: Option<(usize, wgpu::CommandEncoder)>,
+    /// Cached Vulkan reel for `count` (replaces wgpu recording + overlaps shared expert beside picks/VRAM experts).
+    pub(super) reel: Option<(usize, crate::reel::Reel, Option<wgpu::CommandBuffer>)>,
+    /// Counts how many times a given `count` has run through wgpu so wgpu sees all buffers before reel playback.
+    pub(super) reel_seen: Vec<usize>,
 }
 
 /// Borrowed GPU resources needed by the maker thread to pre-encode the next `multislot_step`.
@@ -187,6 +209,76 @@ impl MsEnc<'_> {
         }
         enc
     }
+
+    /// Builds the Vulkan reel `Act` sequence matching `encode(count)`, additionally overlapping
+    /// the shared expert beside the router picks and VRAM experts (exact same layout as `reels.rs`).
+    fn acts(&self, count: usize) -> Option<Vec<crate::reel::Act>> {
+        use crate::reel::Act;
+        let logits_set = self.logits_ram_event?;
+        let rows = (count * self.d * 4) as u64;
+        let copy = |from: &Buffer, at: u64, to: &Buffer, to_at: u64, bytes: u64| Act::Copy(from.clone(), at, to.clone(), to_at, bytes);
+        let list_ms = |out: &mut Vec<Act>, jobs: &[(Job, bool)]| {
+            for (j, _) in jobs {
+                let (kernel, bind, grid) = chosen(j, count);
+                if !grid.contains(&0) {
+                    out.push(Act::Run(self.pipes[kernel].clone(), bind.clone(), grid));
+                }
+            }
+        };
+        let list_jobs = |out: &mut Vec<Act>, jobs: &[Job]| {
+            for j in jobs {
+                let (kernel, bind, grid) = chosen(j, count);
+                if !grid.contains(&0) {
+                    out.push(Act::Run(self.pipes[kernel].clone(), bind.clone(), grid));
+                }
+            }
+        };
+        let beside = std::env::var_os("KEYHOLE_RAW_ORDER").is_none_or(|v| v != "0");
+        let mut acts = Vec::with_capacity(self.layers * 40);
+        acts.push(copy(self.start_host, 0, self.cpu_in, 0, rows));
+        if self.hist.0 == 0 {
+            acts.push(copy(self.start_host, rows, self.ple_in, 0, rows));
+        }
+        for l in 0..self.layers {
+            let ml = &self.ms_layers[l];
+            list_ms(&mut acts, &ml.mixer);
+            match self.layer[l].hand.as_ref() {
+                Some(hand) => {
+                    list_ms(&mut acts, &ml.rest[..ml.rest.len() - 1]);
+                    list_jobs(&mut acts, std::slice::from_ref(hand));
+                }
+                None => {
+                    list_ms(&mut acts, &ml.rest);
+                    acts.push(copy(self.hm, 0, self.x_host, 0, rows));
+                    acts.push(copy(self.picked, 0, self.x_host, rows, (count * 12 * self.used) as u64));
+                }
+            }
+            let vram = &self.layer[l].vram;
+            if beside && vram.len() >= 3 {
+                let (first, rest) = vram.split_at(1);
+                let (shared, experts) = rest.split_at(rest.len() - 2);
+                list_jobs(&mut acts, first);
+                acts.push(Act::Signal(self.events[l][0], true));
+                list_jobs(&mut acts, &experts[..1]);
+                list_jobs(&mut acts, shared);
+                list_jobs(&mut acts, &experts[1..]);
+            } else {
+                acts.push(Act::Signal(self.events[l][0], false));
+                list_jobs(&mut acts, vram);
+            }
+            acts.push(Act::Wait(self.events[l][1]));
+            if !self.bar {
+                acts.push(copy(self.cpu_host, 0, self.cpu_in, 0, rows));
+            }
+            if l + 1 == self.hist.0 {
+                acts.push(copy(self.start_host, rows, self.ple_in, 0, rows));
+            }
+        }
+        list_jobs(&mut acts, self.output_all);
+        acts.push(copy(self.logits_all, 0, self.logits_into, 0, (count * self.vocab * 4) as u64));
+        acts.push(Act::Signal(logits_set, false));
+        Some(acts)
+    }
 }
 
 impl MultiSlot {
@@ -252,7 +344,20 @@ pub(super) fn build(
         (k::attend_class_ms(spec.attend_class_src.clone()), vec![("HEADS", f(spec.heads)), ("KV", f(spec.kv)), ("BUDGET", f(spec.blocks))]),
     );
 
+    // Coalesced PP kernels (unbounded `storage array<TokMeta>`, reusing `attend_group` for G=8 KV sharing).
+    let pp_ple_x = make("ple", (k::as_pp_meta(k::ple_x_ms()), vec![("D", f(spec.dd / 4)), ("EPS", spec.eps)]));
+    let pp_idx_prep = make("indexer", (k::as_pp_meta(k::idx_prep_ms()), vec![("EPS", spec.eps), ("RAW_RING", f(spec.raw_ring))]));
+    let pp_idx_pool = make("indexer", (k::as_pp_meta(k::idx_pool_ms()), vec![("EPS", spec.eps), ("RAW_RING", f(spec.raw_ring))]));
+    let pp_idx_scores = make("indexer", (k::as_pp_meta(k::idx_scores_ms()), vec![("BUDGET", f(spec.blocks)), ("ROW", f(spec.score_row))]));
+    let pp_idx_select = make("indexer", (k::as_pp_meta(k::idx_select_ms(spec.score_row)), vec![("BUDGET", f(spec.blocks)), ("ROW", f(spec.score_row))]));
+    let pp_prep = make("attention", (k::as_pp_meta(kv_form(k::prep_ms())), vec![("HEADS", f(spec.heads)), ("KV", f(spec.kv)), ("EPS", spec.eps)]));
+    let pp_att_group = make(
+        "attention",
+        (k::attend_group_ms(spec.attend_group_src.clone()), vec![("HEADS", f(spec.heads)), ("KV", f(spec.kv)), ("BUDGET", f(spec.blocks))]),
+    );
+
     let meta_buf = gpu.buffer((k::MAX_SLOTS * 16) as u64, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
+    let pp_meta_buf = gpu.buffer((spec.made.max(k::MAX_SLOTS) * 16) as u64, BufferUsages::STORAGE | BufferUsages::COPY_DST);
     let segs_buf = gpu.buffer((k::MAX_SLOTS * 16) as u64, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
     let spans_buf = gpu.buffer((k::MAX_SLOTS * 16) as u64, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
 
@@ -277,21 +382,28 @@ pub(super) fn build(
 
     for (l, lj) in layer.iter().enumerate() {
         let mut mixer = Vec::with_capacity(lj.mixer.len());
+        let mut pp_mixer = Vec::with_capacity(lj.mixer.len());
         for j in &lj.mixer {
             if j.kernel == spec.ple_x {
                 let b = bound.get(&j.bind).expect("ple_x bound");
                 let bufs = [&b[0], &b[1], &b[2], &b[3], &hist, &b[5], &b[6], &b[7], &meta_buf];
+                let pp_bufs = [&b[0], &b[1], &b[2], &b[3], &hist, &b[5], &b[6], &b[7], &pp_meta_buf];
                 mixer.push((mk_job(ms_ple_x, &bufs, j.grid, Per::Y), false));
+                pp_mixer.push((mk_job(pp_ple_x, &pp_bufs, j.grid, Per::Y), MsDispatch::Token));
             } else if j.kernel == spec.ple_hist {
                 let b = bound.get(&j.bind).expect("ple_hist bound");
                 let bufs = [&hist, &b[2], &spans_buf];
-                mixer.push((mk_job(ms_ple_hist, &bufs, j.grid, Per::Y), true));
+                let hj = mk_job(ms_ple_hist, &bufs, j.grid, Per::Y);
+                mixer.push((hj.clone(), true));
+                pp_mixer.push((hj, MsDispatch::Slot));
             } else {
                 mixer.push((j.clone(), false));
+                pp_mixer.push((j.clone(), MsDispatch::Batch));
             }
         }
 
         let mut rest = Vec::with_capacity(lj.rest.len());
+        let mut pp_rest = Vec::with_capacity(lj.rest.len());
         let mut attn_raw: Option<Buffer> = None;
         let mut lin_dn: Option<Buffer> = None;
         for j in &lj.rest {
@@ -302,11 +414,10 @@ pub(super) fn build(
                 conv_states.push(win);
                 lin_of_layer[l] = Some(li);
                 let bufs = [&b[1], &b[2], &conv_states[li], &b[4], &spans_buf];
-                rest.push((mk_job(ms_conv, &bufs, [spec.channels.div_ceil(64) as u32, 1, 1], Per::Y), true));
+                let cj = mk_job(ms_conv, &bufs, [spec.channels.div_ceil(64) as u32, 1, 1], Per::Y);
+                rest.push((cj.clone(), true));
+                pp_rest.push((cj, MsDispatch::Slot));
             } else if j.kernel == spec.delta[0] || j.kernel == spec.delta[1] {
-                // `make()` deduplicates `delta` and `delta_pieces` when both use `delta_relay`:
-                // skip the `Per::Between` duplicate (never runs for `count <= SHORT`) so each
-                // linear layer allocates exactly one `dn_state` buffer.
                 if lin_dn.is_some() {
                     continue;
                 }
@@ -315,9 +426,10 @@ pub(super) fn build(
                 let li = dn_states.len();
                 dn_states.push(dn.clone());
                 lin_dn = Some(dn);
-                // b = [params, u, p, a_neg, dt, norm, s, o]
                 let bufs = [&b[1], &b[2], &b[3], &b[4], &b[5], &dn_states[li], &b[7], &spans_buf];
-                rest.push((mk_job(ms_delta, &bufs, [spec.values as u32, 1, 1], Per::Y), true));
+                let dj = mk_job(ms_delta, &bufs, [spec.values as u32, 1, 1], Per::Y);
+                rest.push((dj.clone(), true));
+                pp_rest.push((dj, MsDispatch::Slot));
             } else if j.kernel == spec.idx_prep {
                 let b = bound.get(&j.bind).expect("idx_prep bound");
                 let raw = floats(n_slots * spec.raw_ring * 128);
@@ -326,24 +438,34 @@ pub(super) fn build(
                 attn_of_layer[l] = Some(ai);
                 attn_raw = Some(raw);
                 let bufs = [&b[1], &b[2], &b[3], &b[4], &raws[ai], &meta_buf];
+                let pp_bufs = [&b[1], &b[2], &b[3], &b[4], &raws[ai], &pp_meta_buf];
                 rest.push((mk_job(ms_idx_prep, &bufs, [5, 1, 1], Per::Y), false));
+                pp_rest.push((mk_job(pp_idx_prep, &pp_bufs, [5, 1, 1], Per::Y), MsDispatch::Token));
             } else if j.kernel == spec.idx_pool {
                 let b = bound.get(&j.bind).expect("idx_pool bound");
                 let raw = attn_raw.as_ref().expect("idx_prep before idx_pool");
                 let bufs = [raw, &b[2], &b[3], &b[4], &meta_buf];
+                let pp_bufs = [raw, &b[2], &b[3], &b[4], &pp_meta_buf];
                 rest.push((mk_job(ms_idx_pool, &bufs, [1, 1, 1], Per::X), false));
+                pp_rest.push((mk_job(pp_idx_pool, &pp_bufs, [1, 1, 1], Per::X), MsDispatch::Token));
             } else if spec.idx_scores.contains(&j.kernel) {
                 let b = bound.get(&j.bind).expect("idx_scores bound");
                 let bufs = [&b[1], &b[2], &b[3], &meta_buf, &segs_buf];
+                let pp_bufs = [&b[1], &b[2], &b[3], &pp_meta_buf, &segs_buf];
                 rest.push((mk_job(ms_idx_scores, &bufs, [(spec.score_row / k::LONG_WG) as u32, 1, 1], Per::Y), false));
+                pp_rest.push((mk_job(pp_idx_scores, &pp_bufs, [(spec.score_row / k::LONG_WG) as u32, 1, 1], Per::Y), MsDispatch::Token));
             } else if j.kernel == spec.idx_select {
                 let b = bound.get(&j.bind).expect("idx_select bound");
                 let bufs = [&b[1], &b[2], &meta_buf, &segs_buf];
+                let pp_bufs = [&b[1], &b[2], &pp_meta_buf, &segs_buf];
                 rest.push((mk_job(ms_idx_select, &bufs, [1, 1, 1], Per::X), false));
+                pp_rest.push((mk_job(pp_idx_select, &pp_bufs, [1, 1, 1], Per::X), MsDispatch::Token));
             } else if j.kernel == spec.prep {
                 let b = bound.get(&j.bind).expect("prep bound");
                 let bufs = [&b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7], &meta_buf];
+                let pp_bufs = [&b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7], &pp_meta_buf];
                 rest.push((mk_job(ms_prep, &bufs, [(spec.heads + 2 * spec.kv) as u32, 1, 1], Per::Y), false));
+                pp_rest.push((mk_job(pp_prep, &pp_bufs, [(spec.heads + 2 * spec.kv) as u32, 1, 1], Per::Y), MsDispatch::Token));
             } else if j.kernel == spec.attend_scores[0] || j.kernel == spec.attend_scores[1] {
                 let b = bound.get(&j.bind).expect("attend_scores bound");
                 let bufs = [&b[1], &b[2], &b[3], &b[4], &meta_buf, &segs_buf];
@@ -352,11 +474,19 @@ pub(super) fn build(
                 let b = bound.get(&j.bind).expect("attend_class bound");
                 let bufs = [&b[1], &b[2], &b[3], &b[4], &b[5], &meta_buf, &segs_buf];
                 rest.push((mk_job(ms_att_class, &bufs, j.grid, j.per), false));
+            } else if j.kernel == spec.attend_group {
+                let b = bound.get(&j.bind).expect("attend_group bound");
+                let pp_bufs = [&b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &pp_meta_buf, &segs_buf];
+                rest.push((j.clone(), false));
+                pp_rest.push((mk_job(pp_att_group, &pp_bufs, [spec.kv as u32, 1, 1], Per::Y), MsDispatch::Token));
             } else {
                 rest.push((j.clone(), false));
+                if !spec.skip_pp.contains(&j.kernel) {
+                    pp_rest.push((j.clone(), MsDispatch::Batch));
+                }
             }
         }
-        ms_layers.push(MsLayer { mixer, rest });
+        ms_layers.push(MsLayer { mixer, rest, pp_mixer, pp_rest });
     }
 
     let ms = MultiSlot {
@@ -366,6 +496,7 @@ pub(super) fn build(
             n_slots
         ],
         meta_buf,
+        pp_meta_buf,
         segs_buf,
         spans_buf,
         dn_states,
@@ -378,6 +509,8 @@ pub(super) fn build(
         prof: [0.0; 4],
         prof_n: 0,
         ahead: None,
+        reel: None,
+        reel_seen: vec![],
     };
     println!(
         "  multi-slot enabled (KEYHOLE_AGENTS={n_slots}): {:.1} MB VRAM for {n_slots} slots' recurrent state ({} linear, {} attn)",
@@ -560,51 +693,65 @@ impl Qwen4 {
         crate::gpu::wrote_host();
 
         self.gpu.queue.write_buffer(&self.params, 0, &k::run(0, count, 0, 0));
-        let pre_enc = {
+        let (pre_enc, play_reel) = {
             let ms = self.multislot.as_mut().unwrap();
             self.gpu.queue.write_buffer(&ms.meta_buf, 0, &k::tok_meta_bytes(&meta_arr));
             self.gpu.queue.write_buffer(&ms.segs_buf, 0, &k::tok_meta_bytes(&segs_arr));
             self.gpu.queue.write_buffer(&ms.spans_buf, 0, &k::tok_meta_bytes(&spans_arr));
-            ms.ahead.take().and_then(|(c, e)| (c == count).then_some(e))
+            let ready_cmd = ms.reel.as_mut().filter(|(c, _, _)| *c == count).and_then(|(_, r, cmd)| Some(cmd.take().unwrap_or_else(|| super::reels::commands(&self.gpu, r))));
+            let pre_enc = if ready_cmd.is_some() { None } else { ms.ahead.take().and_then(|(c, e)| (c == count).then_some(e)) };
+            (pre_enc, ready_cmd)
         };
 
-        // Take pre-encoded command buffer if available, otherwise encode once now.
-        let enc = {
+        let used_reel = play_reel.is_some();
+        let make_reel = self.gpu.reels && !used_reel && {
             let ms = self.multislot.as_ref().unwrap();
-            let ms_enc = MsEnc {
-                gpu: &self.gpu,
-                pipes: &self.pipes,
-                ms_layers: &ms.layers,
-                layer: &self.layer,
-                output_all: &self.output_all,
-                events: &self.events,
-                start_host: &self.start_host,
-                cpu_in: &self.cpu_in,
-                ple_in: &self.ple_in,
-                hm: &self.hm,
-                picked: &self.picked,
-                x_host: &self.x_host,
-                cpu_host: &self.cpu_host,
-                logits_all: &self.logits_all,
-                logits_into: self.logits_ram.as_ref().map_or(&self.logits_staging, |(b, _, _)| b),
-                logits_ram_event: self.logits_ram.as_ref().map(|(_, _, e)| *e),
-                bar: self.cpu_bar.is_some(),
-                hist: self.hist,
-                layers,
-                d,
-                used,
-                vocab,
-            };
-            pre_enc.unwrap_or_else(|| ms_enc.encode(count))
+            ms.reel_seen.contains(&count)
         };
-        self.gpu.submit([enc.finish()]);
+        if let Some(cmd) = play_reel {
+            self.gpu.submit_reel(cmd);
+        } else {
+            let enc = {
+                let ms = self.multislot.as_ref().unwrap();
+                let ms_enc = MsEnc {
+                    gpu: &self.gpu,
+                    pipes: &self.pipes,
+                    ms_layers: &ms.layers,
+                    layer: &self.layer,
+                    output_all: &self.output_all,
+                    events: &self.events,
+                    start_host: &self.start_host,
+                    cpu_in: &self.cpu_in,
+                    ple_in: &self.ple_in,
+                    hm: &self.hm,
+                    picked: &self.picked,
+                    x_host: &self.x_host,
+                    cpu_host: &self.cpu_host,
+                    logits_all: &self.logits_all,
+                    logits_into: self.logits_ram.as_ref().map_or(&self.logits_staging, |(b, _, _)| b),
+                    logits_ram_event: self.logits_ram.as_ref().map(|(_, _, e)| *e),
+                    bar: self.cpu_bar.is_some(),
+                    hist: self.hist,
+                    layers,
+                    d,
+                    used,
+                    vocab,
+                };
+                pre_enc.unwrap_or_else(|| ms_enc.encode(count))
+            };
+            self.gpu.submit([enc.finish()]);
+            let ms = self.multislot.as_mut().unwrap();
+            if !ms.reel_seen.contains(&count) {
+                ms.reel_seen.push(count);
+            }
+        }
         let t_enc = t_all.elapsed().as_secs_f64() - t_rows;
 
-        // Overlap pre-encoding the NEXT lockstep pass (same `count`) with CPU expert execution!
+        // Overlap pre-recording the NEXT lockstep pass (reel if available, else wgpu encoder) with CPU expert execution!
         let saved_still = self.still;
         self.still = true;
         let mut since = Instant::now();
-        let (res, next_enc) = {
+        let (res, next_enc, next_reel_cmd, built_reel) = {
             let ms = self.multislot.as_ref().unwrap();
             let ms_enc = MsEnc {
                 gpu: &self.gpu,
@@ -630,16 +777,39 @@ impl Qwen4 {
                 used,
                 vocab,
             };
+            let cur_reel = ms.reel.as_ref().filter(|(c, _, _)| *c == count).map(|(_, r, _)| r);
             let mut cpu = cpu_view!(self);
             std::thread::scope(|scope| {
-                let maker = scope.spawn(move || ms_enc.encode(count));
+                let maker = scope.spawn(move || {
+                    if let Some(r) = cur_reel {
+                        (None, Some(super::reels::commands(ms_enc.gpu, r)), None)
+                    } else if make_reel {
+                        let built = ms_enc.acts(count).and_then(|acts| ms_enc.gpu.reel(acts));
+                        let cmd = built.as_ref().map(|r| super::reels::commands(ms_enc.gpu, r));
+                        (None, cmd, built)
+                    } else {
+                        (Some(ms_enc.encode(count)), None, None)
+                    }
+                });
                 let res = (0..layers).try_for_each(|l| cpu.layer(l, count, &mut since));
-                let next_enc = maker.join().expect("multislot maker thread");
-                (res, next_enc)
+                let (ne, nr, br) = maker.join().expect("multislot maker thread");
+                (res, ne, nr, br)
             })
         };
         self.still = saved_still;
-        self.multislot.as_mut().unwrap().ahead = Some((count, next_enc));
+        let ms = self.multislot.as_mut().unwrap();
+        if let Some(br) = built_reel {
+            ms.reel = Some((count, br, next_reel_cmd));
+        } else if let Some(nr) = next_reel_cmd {
+            if let Some((c, _, slot)) = ms.reel.as_mut() {
+                if *c == count {
+                    *slot = Some(nr);
+                }
+            }
+        }
+        if let Some(ne) = next_enc {
+            ms.ahead = Some((count, ne));
+        }
         res?;
         let t_cpu = t_all.elapsed().as_secs_f64() - t_rows - t_enc;
 
@@ -678,5 +848,169 @@ impl Qwen4 {
             st.before = [Some(tokens[i]), st.before[0]];
         }
         Ok(out)
+    }
+
+    /// Coalesced multi-agent prefill (Agent-Aligned Sub-Chunking): reads `prompts[a]` into slot `slots[a]`
+    /// for all `K = slots.len()` agents in one super-batch per layer.
+    ///
+    /// Dense projections, shared experts, router, VRAM experts, and RAM/SSD experts (`layer_experts`)
+    /// run ONCE across all `S = sum(prompts[a].len())` tokens (1x weights read, 1x RAM/SSD expert sweep),
+    /// while DeltaNet / conv / PLE / sparse KV execute per-slot with zero cross-agent interference.
+    /// Automatically chunks if `S > self.made`.
+    pub fn multislot_prefill(&mut self, slots: &[usize], prompts: &[&[u32]]) -> io::Result<()> {
+        assert_eq!(slots.len(), prompts.len());
+        let total: usize = prompts.iter().map(|p| p.len()).sum();
+        if total == 0 {
+            return Ok(());
+        }
+        let max_batch = self.made.max(1);
+        // Track remaining slice per agent and pack contiguous chunks up to `max_batch`.
+        let mut cursor = vec![0usize; slots.len()];
+        loop {
+            let mut chunk_slots = vec![];
+            let mut chunk_prompts: Vec<&[u32]> = vec![];
+            let mut used_toks = 0usize;
+            for i in 0..slots.len() {
+                let rem = prompts[i].len() - cursor[i];
+                if rem == 0 {
+                    continue;
+                }
+                let room = max_batch - used_toks;
+                if room == 0 {
+                    break;
+                }
+                let take = rem.min(room);
+                chunk_slots.push(slots[i]);
+                chunk_prompts.push(&prompts[i][cursor[i]..cursor[i] + take]);
+                cursor[i] += take;
+                used_toks += take;
+            }
+            if chunk_slots.is_empty() {
+                break;
+            }
+            self.multislot_prefill_chunk(&chunk_slots, &chunk_prompts)?;
+        }
+        Ok(())
+    }
+
+    fn multislot_prefill_chunk(&mut self, slots: &[usize], prompts: &[&[u32]]) -> io::Result<()> {
+        let k_slots = slots.len();
+        assert!(k_slots >= 1 && k_slots <= k::MAX_SLOTS);
+        let count: usize = prompts.iter().map(|p| p.len()).sum();
+        assert!(count >= 1 && count <= self.made, "coalesced PP chunk {count} exceeds made {}", self.made);
+
+        // Build per-token metadata, per-slot segments, spans, embeddings, and n-grams.
+        let mut meta_words = vec![0u8; count * 16];
+        let mut segs_arr = [[0u32; 4]; k::MAX_SLOTS];
+        let mut spans_arr = [[0u32; 4]; k::MAX_SLOTS];
+        let mut all_tokens = Vec::with_capacity(count);
+        let mut all_grams = Vec::with_capacity(2 * count);
+        let mut max_phys = 0usize;
+        let mut new_befores = Vec::with_capacity(k_slots);
+        {
+            let ms = self.multislot.as_ref().ok_or_else(|| io::Error::other("KEYHOLE_AGENTS not set"))?;
+            let mut off = 0usize;
+            for (ci, (&s, &toks)) in slots.iter().zip(prompts.iter()).enumerate() {
+                let st = ms.slots[s];
+                assert!(st.pos >= st.prefix_len && (st.pos - st.prefix_len) + toks.len() <= st.cap, "slot {s} PP overflow");
+                segs_arr[s] = [st.prefix_blk as u32, st.base_blk as u32, 0, 0];
+                spans_arr[ci] = [off as u32, toks.len() as u32, s as u32, 0];
+                let (grams, nb) = self.grams_after(toks, st.before);
+                all_grams.extend(grams);
+                new_befores.push(nb);
+                for (lt, &tok) in toks.iter().enumerate() {
+                    let lp = st.pos + lt;
+                    let pp = st.phys_pos(lp);
+                    max_phys = max_phys.max(pp + 1);
+                    let row = &mut meta_words[(off + lt) * 16..(off + lt + 1) * 16];
+                    row[0..4].copy_from_slice(&(s as u32).to_le_bytes());
+                    row[4..8].copy_from_slice(&(lp as u32).to_le_bytes());
+                    row[8..12].copy_from_slice(&(pp as u32).to_le_bytes());
+                    row[12..16].copy_from_slice(&(lt as u32).to_le_bytes());
+                    all_tokens.push(tok);
+                }
+                off += toks.len();
+            }
+        }
+
+        self.make_room(max_phys)?;
+        self.moves_made()?;
+        self.copied();
+        self.exact_mask();
+
+        let (d, layers, used) = (self.d, self.layers, self.used);
+        self.routed.clear();
+        self.routed.resize(count * layers * used, NONE);
+
+        // Fetch all S embeddings & n-grams in one parallel batch.
+        let (embeddings, ngram) = self.rows_multislot_pp(&all_tokens, &all_grams)?;
+
+        // Upload multi-slot metadata once for the entire chunk.
+        self.gpu.queue.write_buffer(&self.params, 0, &k::run(0, count, 0, 0));
+        {
+            let ms = self.multislot.as_ref().unwrap();
+            self.gpu.queue.write_buffer(&ms.pp_meta_buf, 0, &meta_words);
+            self.gpu.queue.write_buffer(&ms.segs_buf, 0, &k::tok_meta_bytes(&segs_arr));
+            self.gpu.queue.write_buffer(&ms.spans_buf, 0, &k::tok_meta_bytes(&spans_arr));
+        }
+
+        let mut part = super::batch::Part::for_multislot(count, used, embeddings, ngram);
+        let by = self.chosen_by(count);
+
+        for l in 0..layers {
+            if l == 0 {
+                self.gpu.queue.write_buffer(&self.cpu_in, 0, part.embedding_bytes());
+            }
+            if l == self.hist.0 && !part.ngram_bytes().is_empty() {
+                self.gpu.queue.write_buffer(&self.ple_in, 0, part.ngram_bytes());
+            }
+            let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+            let dispatch_pp = |pass: &mut wgpu::ComputePass, pipes: &[ComputePipeline], jobs: &[(Job, MsDispatch)]| {
+                for (j, mode) in jobs {
+                    let n = match mode {
+                        MsDispatch::Batch => by,
+                        MsDispatch::Token => count,
+                        MsDispatch::Slot => k_slots,
+                    };
+                    let (kernel, bind, [x, y, z]) = chosen(j, n);
+                    if x == 0 || y == 0 || z == 0 {
+                        continue;
+                    }
+                    pass.set_pipeline(&pipes[kernel]);
+                    pass.set_bind_group(0, bind, &[]);
+                    pass.dispatch_workgroups(x, y, z);
+                }
+            };
+            {
+                let ms = self.multislot.as_ref().unwrap();
+                let ml = &ms.layers[l];
+                let mut pass = enc.begin_compute_pass(&Default::default());
+                dispatch_pp(&mut pass, &self.pipes, &ml.pp_mixer);
+                dispatch_pp(&mut pass, &self.pipes, &ml.pp_rest);
+            }
+            enc.copy_buffer_to_buffer(&self.picked, 0, &self.rows.picked_staging, 0, (count * 3 * used * 4) as u64);
+            match self.long_x.as_ref().filter(|_| count >= self.long) {
+                Some(lx) => {
+                    enc.copy_buffer_to_buffer(&self.hm, 0, &lx.host[0].0, 0, (count * d * 4) as u64);
+                    self.gpu.copies_seen(&mut enc);
+                }
+                None => enc.copy_buffer_to_buffer(&self.hm, 0, &self.rows.x_staging, 0, (count * d * 4) as u64),
+            }
+            self.gpu.submit([enc.finish()]);
+
+            let (ahead, uses) = self.layer_picks(&mut part, l)?;
+            let settling = self.layer_experts(&mut part, l, ahead, &uses, super::batch::Settle::Alone, None)?;
+            self.layer_settle(&mut part, settling)?;
+        }
+        self.gpu.wait();
+
+        // Advance each slot's logical position and n-gram history tokens.
+        let ms = self.multislot.as_mut().unwrap();
+        for ((&s, &toks), nb) in slots.iter().zip(prompts.iter()).zip(new_befores) {
+            let st = &mut ms.slots[s];
+            st.pos += toks.len();
+            st.before = nb;
+        }
+        Ok(())
     }
 }

@@ -1265,9 +1265,11 @@ pub fn command(args: &[String]) -> io::Result<()> {
             let ctx = flag("--ctx", 32768);
             let fork_len = flag("--fork", 0);
             let verify_exact = args.iter().any(|a| a == "--verify");
+            let pp_bench = args.iter().any(|a| a == "--pp-bench");
+            let pp_len = flag("--pp-len", 256);
             let prompt_bytes = std::fs::read(path(3))?;
             let prompt: Vec<u32> = prompt_bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
-            let mut m = open(args, path(2), ctx, 1024)?;
+            let mut m = open(args, path(2), ctx, flag("--batch", 1024))?;
             m.still = true;
             if m.multislot_slots() < n_agents {
                 return Err(io::Error::other(format!("set KEYHOLE_AGENTS={n_agents} (loaded {})", m.multislot_slots())));
@@ -1275,12 +1277,99 @@ pub fn command(args: &[String]) -> io::Result<()> {
             let cap_per = if verify_exact {
                 ((m.ctx.saturating_sub(fork_len.next_multiple_of(4))) / n_agents) & !3
             } else {
-                flag("--cap", 512).min((m.ctx.saturating_sub(fork_len.next_multiple_of(4))) / n_agents) & !3
+                flag("--cap", 1024).min((m.ctx.saturating_sub(fork_len.next_multiple_of(4))) / n_agents) & !3
             };
             assert!(cap_per >= 128, "context too small for {n_agents} agents");
             let offsets = [0usize, 13, 29, 47, 61, 83, 107, 131, 157, 179, 199, 223, 241, 263, 281, 307];
             let lens = [7usize, 11, 15, 19, 9, 13, 17, 21, 5, 8, 12, 16, 6, 10, 14, 18];
             let slot_ids: Vec<usize> = (0..n_agents).collect();
+
+            if pp_bench {
+                // Build K distinct agent slices of length `pp_len` (after optional shared prefix `fork_len`).
+                let prefix = &prompt[..fork_len.min(prompt.len().saturating_sub(pp_len + 16))];
+                let base0 = prefix.len().next_multiple_of(4);
+                let slices: Vec<Vec<u32>> = (0..n_agents)
+                    .map(|i| {
+                        let start = (prefix.len() + i * 73) % prompt.len().saturating_sub(pp_len + 1);
+                        let mut v = Vec::with_capacity(pp_len);
+                        for j in 0..pp_len {
+                            v.push(prompt[(start + j) % prompt.len()]);
+                        }
+                        v
+                    })
+                    .collect();
+                let refs: Vec<&[u32]> = slices.iter().map(|v| v.as_slice()).collect();
+
+                // Baseline: K sequential `m.batch` calls (1 agent at a time).
+                let mut seq_logits = vec![];
+                let t_seq = Instant::now();
+                for i in 0..n_agents {
+                    m.reset();
+                    if !prefix.is_empty() {
+                        m.batch(prefix, false)?;
+                    }
+                    let l = m.batch(&refs[i][..pp_len - 1], false)?;
+                    let last = m.step(refs[i][pp_len - 1])?.to_vec();
+                    let _ = l;
+                    seq_logits.push(last);
+                }
+                let dt_seq_full = t_seq.elapsed().as_secs_f64();
+
+                // Pure sequential PP time (without resetting/forking prefix inside loop).
+                let mut seq_pure = 0.0;
+                for i in 0..n_agents {
+                    m.reset();
+                    if !prefix.is_empty() {
+                        m.batch(prefix, false)?;
+                    }
+                    let t0 = Instant::now();
+                    m.batch(&refs[i][..pp_len - 1], false)?;
+                    seq_pure += t0.elapsed().as_secs_f64();
+                }
+
+                // Coalesced: ONE `multislot_prefill` across all K agents!
+                m.reset();
+                if !prefix.is_empty() {
+                    m.batch(prefix, false)?;
+                    for i in 0..n_agents {
+                        m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                    }
+                } else {
+                    for i in 0..n_agents {
+                        m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                    }
+                }
+                let pp_refs: Vec<&[u32]> = refs.iter().map(|r| &r[..pp_len - 1]).collect();
+                let t_coal = Instant::now();
+                m.multislot_prefill(&slot_ids, &pp_refs)?;
+                let dt_coal = t_coal.elapsed().as_secs_f64();
+
+                // Verify the next lockstep TG token's logits against sequential baseline!
+                let last_toks: Vec<u32> = refs.iter().map(|r| r[pp_len - 1]).collect();
+                let ms_logits = m.multislot_step(&slot_ids, &last_toks)?;
+                let mut all_tok_ok = true;
+                let mut worst_diff = 0.0f32;
+                for i in 0..n_agents {
+                    let row = &ms_logits[i * m.vocab..(i + 1) * m.vocab];
+                    let (a, b) = (most_likely(&seq_logits[i]), most_likely(row));
+                    let diff = seq_logits[i].iter().zip(row).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+                    worst_diff = worst_diff.max(diff);
+                    if a != b {
+                        all_tok_ok = false;
+                        println!("  PP slot {i}: tok diff seq={a} coal={b} max_diff={diff:.3e}");
+                    }
+                }
+                let total_pp = (n_agents * (pp_len - 1)) as f64;
+                println!(
+                    "multislot pp bench: agents={n_agents} pp_len={} total_toks={} fork={fork_len} | seq={seq_pure:.3}s ({:.1} tok/s) vs coal={dt_coal:.3}s ({:.1} tok/s) | speedup={:.2}x | tok_exact={all_tok_ok} max_diff={worst_diff:.3e} (seq_total_w_prefix={dt_seq_full:.3}s)",
+                    pp_len - 1,
+                    total_pp as usize,
+                    total_pp / seq_pure,
+                    total_pp / dt_coal,
+                    seq_pure / dt_coal,
+                );
+                return Ok(());
+            }
 
             if verify_exact {
                 // Build N diverse prompts (with optional shared prefix of length fork_len, incl. non-multiples of 4!).

@@ -364,6 +364,32 @@ pub fn attend_scores_ms(base: String) -> String {
     [MS_META, MS_SEG, &s].concat()
 }
 
+/// Converts a token-indexed multi-slot kernel from `uniform array<TokMeta, 16>` (TG)
+/// to unbounded `storage array<TokMeta>` (coalesced PP).
+pub fn as_pp_meta(src: String) -> String {
+    swap(&src, "var<uniform> tmeta: array<TokMeta, 16>;", "var<storage, read> tmeta: array<TokMeta>;")
+}
+
+/// Multi-slot `attend_group` for coalesced PP (uses `storage array<TokMeta>` and `uniform array<SlotSeg, 16>`).
+/// Bindings: `[q, keys, values, qkv, att, chosen, tmeta, segs]`.
+pub fn attend_group_ms(base: String) -> String {
+    let s = swap(&base, "@group(0) @binding(0) var<uniform> pp: Pos;\n", "");
+    let s = swap(&s, "@group(0) @binding(1)", "@group(0) @binding(0)");
+    let s = swap(&s, "@group(0) @binding(2)", "@group(0) @binding(1)");
+    let s = swap(&s, "@group(0) @binding(3)", "@group(0) @binding(2)");
+    let s = swap(&s, "@group(0) @binding(4)", "@group(0) @binding(3)");
+    let s = swap(&s, "@group(0) @binding(5)", "@group(0) @binding(4)");
+    let s = swap(&s, "@group(0) @binding(6)", "@group(0) @binding(5)");
+    let s = swap(
+        &s,
+        "@group(0) @binding(5) var<storage, read> chosen: array<u32>;           // [position][BUDGET]: the blocks IDX_SELECT chose, in order\n",
+        "@group(0) @binding(5) var<storage, read> chosen: array<u32>;           // [position][BUDGET]: the blocks IDX_SELECT chose, in order\n@group(0) @binding(6) var<storage, read> tmeta: array<TokMeta>;\n@group(0) @binding(7) var<uniform> segs: array<SlotSeg, 16>;\n",
+    );
+    let s = replace_place(&s);
+    let s = swap(&s, "    let p = pp.pos + at;", "    let p = tmeta[at].logical_pos;");
+    [MS_META, MS_SEG, &s].concat()
+}
+
 /// Multi-slot `attend_class` (wraps `attend_class()` / `attend_class_by()` / `attend_class_early()`).
 /// Bindings: `[values, chosen, scores, parts, sums, meta, segs]`.
 pub fn attend_class_ms(base: String) -> String {

@@ -544,6 +544,41 @@ pub(super) struct Part {
 }
 
 impl Part {
+    /// Builds a `Part` for `multislot_prefill` (reusing `layer_picks`, `layer_experts`, and `layer_settle`).
+    pub(super) fn for_multislot(count: usize, used: usize, embedding: Vec<f32>, ngram: Vec<f32>) -> Part {
+        Part {
+            who: 0,
+            pos: 0,
+            count,
+            first: 0,
+            whole: count,
+            other: 0,
+            embedding,
+            ngram,
+            rows_due: false,
+            x: vec![],
+            xin: None,
+            later: false,
+            guessing: false,
+            guesses: [0; 2],
+            picks: vec![0; count * 3 * used],
+            sums: vec![],
+            guessed: vec![],
+            laps: [0.0; 10],
+            split: [0.0; 2],
+            moved: [0; 3],
+            since: Instant::now(),
+        }
+    }
+
+    pub(super) fn embedding_bytes(&self) -> &[u8] {
+        bytes(&self.embedding)
+    }
+
+    pub(super) fn ngram_bytes(&self) -> &[u8] {
+        bytes(&self.ngram)
+    }
+
     /// h′ of the layer: where the GPU copied it in RAM (`LongX`), or the CPU's copy.
     fn h(&self) -> &[f32] {
         match self.xin {
@@ -766,7 +801,7 @@ impl Qwen4 {
     }
 
     /// What the jobs of a piece of `count` positions are chosen by (`ROUNDED`).
-    fn chosen_by(&self, count: usize) -> usize {
+    pub(super) fn chosen_by(&self, count: usize) -> usize {
         if self.fast { count + ROUNDED } else { count }
     }
 

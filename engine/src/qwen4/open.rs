@@ -2920,6 +2920,36 @@ impl Qwen4 {
                 if one_copy || conv_in {
                     return Err(io::Error::other("KEYHOLE_AGENTS does not support KEYHOLE_REPLAY/KEYHOLE_CONV_IN yet (run with draft=0)"));
                 }
+                let mut skip_pp: Vec<usize> = vec![attend_join, attend];
+                skip_pp.extend(attend_scores);
+                skip_pp.extend(attend_class);
+                if let Some((_, a, b)) = conv_long {
+                    skip_pp.extend([a, b]);
+                }
+                if let Some(a) = delta_pieces {
+                    skip_pp.extend(a);
+                }
+                if let Some(a) = delta_runs {
+                    skip_pp.push(a);
+                }
+                if let Some(a) = delta_chunks {
+                    skip_pp.push(a);
+                }
+                if let Some((_, a)) = chunked {
+                    skip_pp.extend(a);
+                }
+                if let Some((a, b, _)) = delta16 {
+                    skip_pp.extend([a, b]);
+                }
+                if let Some(a) = idx_scores_long {
+                    skip_pp.push(a);
+                }
+                if let Some(a) = idx_scores_short {
+                    skip_pp.push(a);
+                }
+                if let Some((a, b, _)) = scores16 {
+                    skip_pp.extend([a, b]);
+                }
                 let spec = super::multislot::MsSpec {
                     ple_x,
                     ple_hist,
@@ -2932,6 +2962,10 @@ impl Qwen4 {
                     prep,
                     attend_scores,
                     attend_class,
+                    attend_group,
+                    attend_group_src: group_source.0.clone(),
+                    skip_pp,
+                    made: max,
                     score_row,
                     blocks,
                     heads,
