@@ -1466,6 +1466,25 @@ pub fn command(args: &[String]) -> io::Result<()> {
                     .map(|i| prompt[(prefix.len() + i * 7) % prompt.len()])
                     .collect();
 
+                // 0. Warmup pass so both `d=0` and `ws-lookup+def` run with the exact same warm RAM/GPU state!
+                let warm_steps = 8usize.min(gen_tokens);
+                m.reset();
+                if !prefix.is_empty() {
+                    m.batch(prefix, false)?;
+                    let base0 = prefix.len().next_multiple_of(4);
+                    for i in 0..n_agents {
+                        m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                    }
+                } else {
+                    for i in 0..n_agents {
+                        m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                    }
+                }
+                let mut wt = seed_toks.clone();
+                for _ in 0..warm_steps {
+                    wt = m.multislot_step_argmax(&slot_ids, &wt)?;
+                }
+
                 // 1. Baseline lockstep d=0 (collect exact greedy tokens for parity check!).
                 m.reset();
                 if !prefix.is_empty() {
@@ -1496,6 +1515,25 @@ pub fn command(args: &[String]) -> io::Result<()> {
                 let mut ws = crate::lookup::WorkspaceLookup::new();
                 // Seed workspace with the entire prompt (simulating shared repo files/tool outputs).
                 ws.ingest(&prompt);
+                // Warm `def_reel` with 2 dummy passes so Reel build isn't charged to the timed loop!
+                m.reset();
+                if !prefix.is_empty() {
+                    m.batch(prefix, false)?;
+                    let base0 = prefix.len().next_multiple_of(4);
+                    for i in 0..n_agents {
+                        m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                    }
+                } else {
+                    for i in 0..n_agents {
+                        m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                    }
+                }
+                {
+                    let dummy: Vec<Vec<u32>> = seed_toks.iter().map(|&t| vec![t]).collect();
+                    let drefs: Vec<&[u32]> = dummy.iter().map(|v| v.as_slice()).collect();
+                    let _ = m.multislot_verify(&slot_ids, &drefs, true)?;
+                    let _ = m.multislot_verify(&slot_ids, &drefs, true)?;
+                }
                 m.reset();
                 if !prefix.is_empty() {
                     m.batch(prefix, false)?;
