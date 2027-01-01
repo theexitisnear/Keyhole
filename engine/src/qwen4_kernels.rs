@@ -53,7 +53,7 @@ pub use shaped::{q8_as, q4_as, bf16_as, glu_as, Tile, after_moe_four, after_mixe
 pub use look::{look, looks, look_rows, look_slot, LOOK_DIRS, LOOK_GROUPS, LOOK_WORDS};
 pub use few::{few_prep, few_max, few_hist, few_threshold, few_pick, few_out, FEW_STATE, FEW_MOST, FEW_DENSE, FEW_GROUPS};
 pub use kvram::{resolve, resolve_words, fits, only_where, gather, save, clear, stage, unstage, kvram_prep, kvram_attend, GATHER_GROUPS};
-pub use multislot::{MAX_SLOTS, ARGMAX_TILE, tok_meta_bytes, as_pp_meta, ple_x_ms, ple_hist_ms, conv_ms, delta_ms, idx_prep_ms, idx_pool_ms, idx_scores_ms, idx_select_ms, prep_ms, attend_scores_ms, attend_class_ms, attend_group_ms, argmax_s1_ms, argmax_s2_ms};
+pub use multislot::{MAX_SLOTS, MAX_DEF_SLOTS, MAX_D, MAX_SNAP, ARGMAX_TILE, tok_meta_bytes, as_pp_meta, ple_x_ms, ple_hist_ms, conv_ms, delta_ms, ple_x_def_ms, ple_hist_def_ms, conv_def_ms, delta_def_ms, idx_prep_ms, idx_pool_ms, idx_scores_ms, idx_select_ms, prep_ms, attend_scores_ms, attend_class_ms, attend_group_ms, argmax_s1_ms, argmax_s2_ms};
 
 /// What every kernel of a run is told: the position of its first token, and how many follow.
 /// And what two kinds of run add: the head's, how many rows before its own a position's

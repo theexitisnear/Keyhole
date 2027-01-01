@@ -22,6 +22,8 @@ pub struct SlotState {
     pub cap: usize,
     /// n-gram layer's two previous tokens (for `rows_ask`).
     pub before: [Option<u32>; 2],
+    /// Accepted draft count from the previous speculative `multislot_verify` pass (`0..=MAX_D`).
+    pub prev_acc: usize,
 }
 
 impl SlotState {
@@ -116,6 +118,15 @@ pub(super) struct MultiSlot {
     pub(super) reel_argmax: Option<(usize, crate::reel::Reel, Option<wgpu::CommandBuffer>)>,
     /// Counts how many times a given `(count, argmax_only)` has run through wgpu so wgpu sees all buffers before reel playback.
     pub(super) reel_seen: Vec<(usize, bool)>,
+    /// Per-layer replacement job lists for deferred-commit speculative verification (`KEYHOLE_MS_SPEC=1`).
+    pub(super) def_layers: Vec<MsLayer>,
+    /// Snapshot buffers for deferred-commit speculative verification (`KEYHOLE_MS_SPEC=1`, else empty).
+    pub(super) ple_snap: Option<Buffer>,
+    pub(super) conv_snap: Vec<Buffer>,
+    pub(super) kvab: Vec<Buffer>,
+    /// Cached Vulkan reel for deferred-commit `multislot_verify`, keyed by `(n_slots, total_b, argmax_only)`.
+    pub(super) def_reel: Option<((usize, usize, bool), crate::reel::Reel, Option<wgpu::CommandBuffer>)>,
+    pub(super) def_reel_seen: Vec<(usize, usize, bool)>,
     /// 2-pass exact GPU argmax matching `crate::sampling::most_likely`.
     pub(super) argmax_s1: Job,
     pub(super) argmax_s2: Job,
@@ -151,6 +162,7 @@ struct MsEnc<'a> {
     d: usize,
     used: usize,
     vocab: usize,
+    n_active: usize,
 }
 
 // Safety: all referenced GPU handles are immutable/Sync during encoding, matching `encode::Enc`.
@@ -165,8 +177,9 @@ impl MsEnc<'_> {
             enc.copy_buffer_to_buffer(self.start_host, rows, self.ple_in, 0, rows);
         }
         let dispatch_ms = |pass: &mut wgpu::ComputePass, jobs: &[(Job, bool)]| {
-            for (j, _slot_y) in jobs {
+            for (j, slot_y) in jobs {
                 let (kernel, bind, [x, y, z]) = chosen(j, count);
+                let y = if *slot_y { self.n_active as u32 } else { y };
                 if x == 0 || y == 0 || z == 0 {
                     continue;
                 }
@@ -241,8 +254,10 @@ impl MsEnc<'_> {
         let rows = (count * self.d * 4) as u64;
         let copy = |from: &Buffer, at: u64, to: &Buffer, to_at: u64, bytes: u64| Act::Copy(from.clone(), at, to.clone(), to_at, bytes);
         let list_ms = |out: &mut Vec<Act>, jobs: &[(Job, bool)]| {
-            for (j, _) in jobs {
-                let (kernel, bind, grid) = chosen(j, count);
+            for (j, slot_y) in jobs {
+                let (kernel, bind, [x, y, z]) = chosen(j, count);
+                let y = if *slot_y { self.n_active as u32 } else { y };
+                let grid = [x, y, z];
                 if !grid.contains(&0) {
                     out.push(Act::Run(self.pipes[kernel].clone(), bind.clone(), grid));
                 }
@@ -387,6 +402,26 @@ pub(super) fn build(
     let argmax_groups = spec.vocab.div_ceil(k::ARGMAX_TILE) as u32;
     let ms_argmax_s1 = make("argmax", (k::argmax_s1_ms(), vec![("VOCAB", f(spec.vocab)), ("GROUPS", f(argmax_groups as usize))]));
     let ms_argmax_s2 = make("argmax", (k::argmax_s2_ms(), vec![("GROUPS", f(argmax_groups as usize))]));
+    let spec_on = std::env::var_os("KEYHOLE_MS_SPEC").is_some_and(|v| v == "1");
+    let def_kernels = spec_on.then(|| {
+        let d_ple_x = make("ple", (k::ple_x_def_ms(), vec![("D", f(spec.dd / 4)), ("EPS", spec.eps)]));
+        let d_ple_hist = make("ple", (k::ple_hist_def_ms(), vec![("D", f(spec.dd / 4))]));
+        let d_conv = make("convolution", (k::conv_def_ms(), vec![("CHANNELS", f(spec.channels)), ("ROW", f(spec.row))]));
+        let d_delta = make(
+            "delta rule",
+            (
+                k::delta_def_ms(spec.delta_groups),
+                vec![
+                    ("KEYS", f(spec.keys)),
+                    ("VALUES", f(spec.values)),
+                    ("EPS", spec.eps),
+                    ("SCALE", (1.0 / (spec.dk as f64).sqrt()) as f32 as f64),
+                    ("ROW", f(spec.row)),
+                ],
+            ),
+        );
+        (d_ple_x, d_ple_hist, d_conv, d_delta)
+    });
 
     let meta_buf = gpu.buffer((k::MAX_SLOTS * 16) as u64, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
     let pp_meta_buf = gpu.buffer((spec.made.max(k::MAX_SLOTS) * 16) as u64, BufferUsages::STORAGE | BufferUsages::COPY_DST);
@@ -412,9 +447,17 @@ pub(super) fn build(
         alt: None,
     };
 
+    let def_slots = n_slots.min(k::MAX_DEF_SLOTS);
+    let ple_snap = def_kernels.map(|_| floats(def_slots * k::MAX_SNAP * 9 * spec.dd));
+    let mut conv_snap = vec![];
+    let mut kvab = vec![];
+    let mut def_layers = Vec::with_capacity(if def_kernels.is_some() { layer.len() } else { 0 });
+    let kvab_stride = (spec.keys + spec.values) * spec.dk + 2 * spec.values;
+
     for (l, lj) in layer.iter().enumerate() {
         let mut mixer = Vec::with_capacity(lj.mixer.len());
         let mut pp_mixer = Vec::with_capacity(lj.mixer.len());
+        let mut d_mixer = Vec::with_capacity(if def_kernels.is_some() { lj.mixer.len() } else { 0 });
         for j in &lj.mixer {
             if j.kernel == spec.ple_x {
                 let b = bound.get(&j.bind).expect("ple_x bound");
@@ -422,22 +465,35 @@ pub(super) fn build(
                 let pp_bufs = [&b[0], &b[1], &b[2], &b[3], &hist, &b[5], &b[6], &b[7], &pp_meta_buf];
                 mixer.push((mk_job(ms_ple_x, &bufs, j.grid, Per::Y), false));
                 pp_mixer.push((mk_job(pp_ple_x, &pp_bufs, j.grid, Per::Y), MsDispatch::Token));
+                if let (Some((d_ple_x, _, _, _)), Some(ps)) = (def_kernels, &ple_snap) {
+                    let d_bufs = [&b[0], &b[1], &b[2], &b[3], ps, &b[5], &b[6], &b[7], &meta_buf];
+                    d_mixer.push((mk_job(d_ple_x, &d_bufs, j.grid, Per::Y), false));
+                }
             } else if j.kernel == spec.ple_hist {
                 let b = bound.get(&j.bind).expect("ple_hist bound");
                 let bufs = [&hist, &b[2], &spans_buf];
                 let hj = mk_job(ms_ple_hist, &bufs, j.grid, Per::Y);
                 mixer.push((hj.clone(), true));
                 pp_mixer.push((hj, MsDispatch::Slot));
+                if let (Some((_, d_ple_hist, _, _)), Some(ps)) = (def_kernels, &ple_snap) {
+                    let d_bufs = [ps, &b[2], &spans_buf];
+                    d_mixer.push((mk_job(d_ple_hist, &d_bufs, j.grid, Per::Y), true));
+                }
             } else {
                 mixer.push((j.clone(), false));
                 pp_mixer.push((j.clone(), MsDispatch::Batch));
+                if def_kernels.is_some() {
+                    d_mixer.push((j.clone(), false));
+                }
             }
         }
 
         let mut rest = Vec::with_capacity(lj.rest.len());
         let mut pp_rest = Vec::with_capacity(lj.rest.len());
+        let mut d_rest = Vec::with_capacity(if def_kernels.is_some() { lj.rest.len() } else { 0 });
         let mut attn_raw: Option<Buffer> = None;
         let mut lin_dn: Option<Buffer> = None;
+        let mut lin_def_dn = false;
         for j in &lj.rest {
             if j.kernel == spec.conv {
                 let b = bound.get(&j.bind).expect("conv bound");
@@ -449,6 +505,12 @@ pub(super) fn build(
                 let cj = mk_job(ms_conv, &bufs, [spec.channels.div_ceil(64) as u32, 1, 1], Per::Y);
                 rest.push((cj.clone(), true));
                 pp_rest.push((cj, MsDispatch::Slot));
+                if let Some((_, _, d_conv, _)) = def_kernels {
+                    let cs = floats(def_slots * k::MAX_SNAP * 3 * spec.channels);
+                    let d_bufs = [&b[1], &b[2], &cs, &b[4], &spans_buf];
+                    d_rest.push((mk_job(d_conv, &d_bufs, [spec.channels.div_ceil(64) as u32, 1, 1], Per::Y), true));
+                    conv_snap.push(cs);
+                }
             } else if j.kernel == spec.delta[0] || j.kernel == spec.delta[1] {
                 if lin_dn.is_some() {
                     continue;
@@ -462,6 +524,15 @@ pub(super) fn build(
                 let dj = mk_job(ms_delta, &bufs, [spec.values as u32, 1, 1], Per::Y);
                 rest.push((dj.clone(), true));
                 pp_rest.push((dj, MsDispatch::Slot));
+                if let Some((_, _, _, d_delta)) = def_kernels {
+                    if !lin_def_dn {
+                        let kb = floats(def_slots * k::MAX_D * kvab_stride);
+                        let d_bufs = [&b[1], &b[2], &b[3], &b[4], &b[5], &dn_states[li], &b[7], &spans_buf, &kb];
+                        d_rest.push((mk_job(d_delta, &d_bufs, [spec.values as u32, 1, 1], Per::Y), true));
+                        kvab.push(kb);
+                        lin_def_dn = true;
+                    }
+                }
             } else if j.kernel == spec.idx_prep {
                 let b = bound.get(&j.bind).expect("idx_prep bound");
                 let raw = floats(n_slots * spec.raw_ring * 128);
@@ -471,54 +542,91 @@ pub(super) fn build(
                 attn_raw = Some(raw);
                 let bufs = [&b[1], &b[2], &b[3], &b[4], &raws[ai], &meta_buf];
                 let pp_bufs = [&b[1], &b[2], &b[3], &b[4], &raws[ai], &pp_meta_buf];
-                rest.push((mk_job(ms_idx_prep, &bufs, [5, 1, 1], Per::Y), false));
+                let jj = mk_job(ms_idx_prep, &bufs, [5, 1, 1], Per::Y);
+                rest.push((jj.clone(), false));
+                if def_kernels.is_some() {
+                    d_rest.push((jj, false));
+                }
                 pp_rest.push((mk_job(pp_idx_prep, &pp_bufs, [5, 1, 1], Per::Y), MsDispatch::Token));
             } else if j.kernel == spec.idx_pool {
                 let b = bound.get(&j.bind).expect("idx_pool bound");
                 let raw = attn_raw.as_ref().expect("idx_prep before idx_pool");
                 let bufs = [raw, &b[2], &b[3], &b[4], &meta_buf];
                 let pp_bufs = [raw, &b[2], &b[3], &b[4], &pp_meta_buf];
-                rest.push((mk_job(ms_idx_pool, &bufs, [1, 1, 1], Per::X), false));
+                let jj = mk_job(ms_idx_pool, &bufs, [1, 1, 1], Per::X);
+                rest.push((jj.clone(), false));
+                if def_kernels.is_some() {
+                    d_rest.push((jj, false));
+                }
                 pp_rest.push((mk_job(pp_idx_pool, &pp_bufs, [1, 1, 1], Per::X), MsDispatch::Token));
             } else if spec.idx_scores.contains(&j.kernel) {
                 let b = bound.get(&j.bind).expect("idx_scores bound");
                 let bufs = [&b[1], &b[2], &b[3], &meta_buf, &segs_buf];
                 let pp_bufs = [&b[1], &b[2], &b[3], &pp_meta_buf, &segs_buf];
-                rest.push((mk_job(ms_idx_scores, &bufs, [(spec.score_row / k::LONG_WG) as u32, 1, 1], Per::Y), false));
+                let jj = mk_job(ms_idx_scores, &bufs, [(spec.score_row / k::LONG_WG) as u32, 1, 1], Per::Y);
+                rest.push((jj.clone(), false));
+                if def_kernels.is_some() {
+                    d_rest.push((jj, false));
+                }
                 pp_rest.push((mk_job(pp_idx_scores, &pp_bufs, [(spec.score_row / k::LONG_WG) as u32, 1, 1], Per::Y), MsDispatch::Token));
             } else if j.kernel == spec.idx_select {
                 let b = bound.get(&j.bind).expect("idx_select bound");
                 let bufs = [&b[1], &b[2], &meta_buf, &segs_buf];
                 let pp_bufs = [&b[1], &b[2], &pp_meta_buf, &segs_buf];
-                rest.push((mk_job(ms_idx_select, &bufs, [1, 1, 1], Per::X), false));
+                let jj = mk_job(ms_idx_select, &bufs, [1, 1, 1], Per::X);
+                rest.push((jj.clone(), false));
+                if def_kernels.is_some() {
+                    d_rest.push((jj, false));
+                }
                 pp_rest.push((mk_job(pp_idx_select, &pp_bufs, [1, 1, 1], Per::X), MsDispatch::Token));
             } else if j.kernel == spec.prep {
                 let b = bound.get(&j.bind).expect("prep bound");
                 let bufs = [&b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7], &meta_buf];
                 let pp_bufs = [&b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &b[7], &pp_meta_buf];
-                rest.push((mk_job(ms_prep, &bufs, [(spec.heads + 2 * spec.kv) as u32, 1, 1], Per::Y), false));
+                let jj = mk_job(ms_prep, &bufs, [(spec.heads + 2 * spec.kv) as u32, 1, 1], Per::Y);
+                rest.push((jj.clone(), false));
+                if def_kernels.is_some() {
+                    d_rest.push((jj, false));
+                }
                 pp_rest.push((mk_job(pp_prep, &pp_bufs, [(spec.heads + 2 * spec.kv) as u32, 1, 1], Per::Y), MsDispatch::Token));
             } else if j.kernel == spec.attend_scores[0] || j.kernel == spec.attend_scores[1] {
                 let b = bound.get(&j.bind).expect("attend_scores bound");
                 let bufs = [&b[1], &b[2], &b[3], &b[4], &meta_buf, &segs_buf];
-                rest.push((mk_job(ms_att_scores, &bufs, j.grid, j.per), false));
+                let jj = mk_job(ms_att_scores, &bufs, j.grid, j.per);
+                rest.push((jj.clone(), false));
+                if def_kernels.is_some() {
+                    d_rest.push((jj, false));
+                }
             } else if j.kernel == spec.attend_class[0] || j.kernel == spec.attend_class[1] {
                 let b = bound.get(&j.bind).expect("attend_class bound");
                 let bufs = [&b[1], &b[2], &b[3], &b[4], &b[5], &meta_buf, &segs_buf];
-                rest.push((mk_job(ms_att_class, &bufs, j.grid, j.per), false));
+                let jj = mk_job(ms_att_class, &bufs, j.grid, j.per);
+                rest.push((jj.clone(), false));
+                if def_kernels.is_some() {
+                    d_rest.push((jj, false));
+                }
             } else if j.kernel == spec.attend_group {
                 let b = bound.get(&j.bind).expect("attend_group bound");
                 let pp_bufs = [&b[1], &b[2], &b[3], &b[4], &b[5], &b[6], &pp_meta_buf, &segs_buf];
                 rest.push((j.clone(), false));
+                if def_kernels.is_some() {
+                    d_rest.push((j.clone(), false));
+                }
                 pp_rest.push((mk_job(pp_att_group, &pp_bufs, [spec.kv as u32, 1, 1], Per::Y), MsDispatch::Token));
             } else {
                 rest.push((j.clone(), false));
+                if def_kernels.is_some() {
+                    d_rest.push((j.clone(), false));
+                }
                 if !spec.skip_pp.contains(&j.kernel) {
                     pp_rest.push((j.clone(), MsDispatch::Batch));
                 }
             }
         }
         ms_layers.push(MsLayer { mixer, rest, pp_mixer, pp_rest });
+        if def_kernels.is_some() {
+            def_layers.push(MsLayer { mixer: d_mixer, rest: d_rest, pp_mixer: vec![], pp_rest: vec![] });
+        }
     }
 
     let argmax_partial = floats(k::MAX_SLOTS * argmax_groups as usize * 2);
@@ -529,7 +637,7 @@ pub(super) fn build(
     let ms = MultiSlot {
         n_slots,
         slots: vec![
-            SlotState { prefix_len: 0, prefix_blk: 0, base_blk: 0, pos: 0, cap: 0, before: [None; 2] };
+            SlotState { prefix_len: 0, prefix_blk: 0, base_blk: 0, pos: 0, cap: 0, before: [None; 2], prev_acc: 0 };
             n_slots
         ],
         meta_buf,
@@ -549,12 +657,28 @@ pub(super) fn build(
         reel: None,
         reel_argmax: None,
         reel_seen: vec![],
+        def_layers,
+        ple_snap,
+        conv_snap,
+        kvab,
+        def_reel: None,
+        def_reel_seen: vec![],
         argmax_s1,
         argmax_s2,
         argmax_groups,
         argmax_ram,
         argmax_at: argmax_at as *const u32,
     };
+    if ms.ple_snap.is_some() {
+        let def_bytes = ms.ple_snap.as_ref().map_or(0, Buffer::size)
+            + ms.conv_snap.iter().map(Buffer::size).sum::<u64>()
+            + ms.kvab.iter().map(Buffer::size).sum::<u64>();
+        println!(
+            "  deferred-commit DeltaNet enabled (KEYHOLE_MS_SPEC=1): {:.1} MB VRAM total for up to {def_slots} slots x d<={} (0 state matrix dup)",
+            def_bytes as f64 / 1e6,
+            k::MAX_D,
+        );
+    }
     println!(
         "  multi-slot enabled (KEYHOLE_AGENTS={n_slots}): {:.1} MB VRAM for {n_slots} slots' recurrent state ({} linear, {} attn)",
         ms.state_bytes() as f64 / 1e6,
@@ -594,10 +718,15 @@ impl Qwen4 {
         assert!(slot < ms.n_slots, "slot {slot} >= {}", ms.n_slots);
 
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-        // 1. Copy n-gram history (self.state[0]) -> ms.hist[slot]
+        // 1. Copy n-gram history (self.state[0]) -> ms.hist[slot] (and ple_snap[slot][0] if KEYHOLE_MS_SPEC=1)
         let hist_one = self.state[0].size(); // 1 copy of 9 * 4 * d * 4
         assert_eq!(hist_one * ms.n_slots as u64, ms.hist.size());
         enc.copy_buffer_to_buffer(&self.state[0], 0, &ms.hist, slot as u64 * hist_one, hist_one);
+        if let Some(ps) = &ms.ple_snap {
+            if slot < k::MAX_DEF_SLOTS {
+                enc.copy_buffer_to_buffer(&self.state[0], 0, ps, (slot * k::MAX_SNAP) as u64 * hist_one, hist_one);
+            }
+        }
 
         // 2. Copy linear-attention window & S (self.state[1 + 2*li], self.state[2 + 2*li])
         let (copies, ring) = (self.copies as u64, self.ring as u64);
@@ -610,6 +739,11 @@ impl Qwen4 {
             let off_s = (ring % copies) * s_one;
             enc.copy_buffer_to_buffer(win_buf, off_win, &ms.conv_states[li], slot as u64 * win_one, win_one);
             enc.copy_buffer_to_buffer(s_buf, off_s, &ms.dn_states[li], slot as u64 * s_one, s_one);
+            if let Some(cs) = ms.conv_snap.get(li) {
+                if slot < k::MAX_DEF_SLOTS {
+                    enc.copy_buffer_to_buffer(win_buf, off_win, cs, (slot * k::MAX_SNAP) as u64 * win_one, win_one);
+                }
+            }
         }
 
         // 3. Copy indexer raw ring's 4 keys of the block `prefix_len` is in -> ms.raws[ai]
@@ -637,7 +771,7 @@ impl Qwen4 {
 
         let before = self.before;
         let ms = self.multislot.as_mut().unwrap();
-        ms.slots[slot] = SlotState { prefix_len, prefix_blk, base_blk, pos: prefix_len, cap, before };
+        ms.slots[slot] = SlotState { prefix_len, prefix_blk, base_blk, pos: prefix_len, cap, before, prev_acc: 0 };
         Ok(())
     }
 
@@ -652,9 +786,19 @@ impl Qwen4 {
         let mut enc = self.gpu.device.create_command_encoder(&Default::default());
         let hist_one = ms.hist.size() / ms.n_slots as u64;
         enc.clear_buffer(&ms.hist, slot as u64 * hist_one, Some(hist_one));
-        for buf in &ms.conv_states {
+        if let Some(ps) = &ms.ple_snap {
+            if slot < k::MAX_DEF_SLOTS {
+                enc.clear_buffer(ps, (slot * k::MAX_SNAP) as u64 * hist_one, Some(k::MAX_SNAP as u64 * hist_one));
+            }
+        }
+        for (li, buf) in ms.conv_states.iter().enumerate() {
             let one = buf.size() / ms.n_slots as u64;
             enc.clear_buffer(buf, slot as u64 * one, Some(one));
+            if let Some(cs) = ms.conv_snap.get(li) {
+                if slot < k::MAX_DEF_SLOTS {
+                    enc.clear_buffer(cs, (slot * k::MAX_SNAP) as u64 * one, Some(k::MAX_SNAP as u64 * one));
+                }
+            }
         }
         for buf in &ms.dn_states {
             let one = buf.size() / ms.n_slots as u64;
@@ -668,7 +812,7 @@ impl Qwen4 {
         self.gpu.wait();
 
         let ms = self.multislot.as_mut().unwrap();
-        ms.slots[slot] = SlotState { prefix_len: 0, prefix_blk: 0, base_blk: base_pos / 4, pos: 0, cap, before: [None; 2] };
+        ms.slots[slot] = SlotState { prefix_len: 0, prefix_blk: 0, base_blk: base_pos / 4, pos: 0, cap, before: [None; 2], prev_acc: 0 };
         Ok(())
     }
 
@@ -797,6 +941,7 @@ impl Qwen4 {
                     d,
                     used,
                     vocab,
+                    n_active: count,
                 };
                 pre_enc.unwrap_or_else(|| ms_enc.encode(count))
             };
@@ -839,6 +984,7 @@ impl Qwen4 {
                 d,
                 used,
                 vocab,
+                n_active: count,
             };
             let reel_slot = if argmax_only { &ms.reel_argmax } else { &ms.reel };
             let cur_reel = reel_slot.as_ref().filter(|(c, _, _)| *c == count).map(|(_, r, _)| r);
@@ -1143,5 +1289,247 @@ impl Qwen4 {
             st.before = nb;
         }
         Ok(())
+    }
+
+    /// Commits `accepted` tokens (length `1..=count_t`, where `accepted[0]` is the guaranteed
+    /// accepted token of `lt = 0`) for slot `slot` after a `multislot_verify` pass.
+    /// Zero GPU rollback: `dn_state` already holds `S(0)`, and setting `prev_acc = accepted.len() - 1`
+    /// causes the next `multislot_verify` pass to replay those accepted draft tuples in registers.
+    pub fn multislot_commit(&mut self, slot: usize, accepted: &[u32]) {
+        assert!((1..=k::MAX_SNAP).contains(&accepted.len()), "accepted len {} out of 1..={}", accepted.len(), k::MAX_SNAP);
+        let ms = self.multislot.as_mut().unwrap();
+        let st = &mut ms.slots[slot];
+        for &tok in accepted {
+            st.before = [Some(tok), st.before[0]];
+        }
+        st.pos += accepted.len();
+        st.prev_acc = accepted.len() - 1;
+    }
+
+    /// Deferred-commit speculative verification pass for `slots.len()` active slots where slot `i`
+    /// supplies `slices[i]` (`1..=1+MAX_D` tokens: `[guaranteed_tok, draft_1, ...]`).
+    /// Returns `(logits, argmax_ids)` for all `B = sum(slices[i].len())` positions.
+    /// Call `multislot_commit(slot, accepted)` for each slot afterwards.
+    pub fn multislot_verify(&mut self, slots: &[usize], slices: &[&[u32]], argmax_only: bool) -> io::Result<(Vec<f32>, Vec<u32>)> {
+        let n_active = slots.len();
+        assert_eq!(n_active, slices.len());
+        let count: usize = slices.iter().map(|s| s.len()).sum();
+        assert!(n_active >= 1 && n_active <= k::MAX_DEF_SLOTS);
+        assert!(count >= 1 && count <= self.short.min(k::MAX_SLOTS));
+
+        let mut meta_arr = [[0u32; 4]; k::MAX_SLOTS];
+        let mut segs_arr = [[0u32; 4]; k::MAX_SLOTS];
+        let mut spans_arr = [[0u32; 4]; k::MAX_SLOTS];
+        let mut all_tokens = Vec::with_capacity(count);
+        let mut all_grams = Vec::with_capacity(2 * count);
+        let mut max_phys = 0usize;
+        {
+            let ms = self.multislot.as_ref().ok_or_else(|| io::Error::other("KEYHOLE_AGENTS not set"))?;
+            assert!(!ms.def_layers.is_empty(), "set KEYHOLE_MS_SPEC=1 for multislot_verify");
+            let mut off = 0usize;
+            for (ci, (&s, &toks)) in slots.iter().zip(slices.iter()).enumerate() {
+                assert!(s < k::MAX_DEF_SLOTS && (1..=k::MAX_SNAP).contains(&toks.len()));
+                let st = ms.slots[s];
+                assert!(st.pos >= st.prefix_len && (st.pos - st.prefix_len) + toks.len() <= st.cap, "slot {s} overflow");
+                assert!(st.prev_acc <= k::MAX_D);
+                segs_arr[s] = [st.prefix_blk as u32, st.base_blk as u32, 0, 0];
+                spans_arr[ci] = [off as u32, toks.len() as u32, s as u32, st.prev_acc as u32];
+                let (grams, _) = self.grams_after(toks, st.before);
+                all_grams.extend(grams);
+                for (lt, &tok) in toks.iter().enumerate() {
+                    let lp = st.pos + lt;
+                    let pp = st.phys_pos(lp);
+                    max_phys = max_phys.max(pp + 1);
+                    meta_arr[off + lt] = [s as u32, lp as u32, pp as u32, (lt as u32) | ((st.prev_acc as u32) << 8)];
+                    all_tokens.push(tok);
+                }
+                off += toks.len();
+            }
+        }
+
+        self.make_room(max_phys)?;
+        self.moves_made()?;
+        self.arrive();
+        self.exact_mask();
+
+        let (d, layers, used, vocab) = (self.d, self.layers, self.used, self.vocab);
+        self.routed.clear();
+        self.routed.resize(count * layers * used, NONE);
+
+        let t_all = Instant::now();
+        let embeddings = self.rows_multislot_grams_ask(&all_tokens, &all_grams)?;
+        let early = if self.hist.0 == 0 { Some(self.rows_take()?) } else { None };
+        let t_rows = t_all.elapsed().as_secs_f64();
+
+        for &e in self.events.iter().flatten() {
+            self.gpu.reset(e);
+        }
+        if let Some((_, _, event)) = &self.logits_ram {
+            self.gpu.reset(*event);
+        }
+
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes(&embeddings).as_ptr(), self.start_out, count * d * 4);
+            if let Some(ng) = &early {
+                std::ptr::copy_nonoverlapping(bytes(ng).as_ptr(), self.start_out.add(count * d * 4), count * d * 4);
+            }
+        }
+        crate::gpu::wrote_host();
+
+        self.gpu.queue.write_buffer(&self.params, 0, &k::run(0, count, 0, 0));
+        let key = (n_active, count, argmax_only);
+        let play_reel = {
+            let ms = self.multislot.as_mut().unwrap();
+            self.gpu.queue.write_buffer(&ms.meta_buf, 0, &k::tok_meta_bytes(&meta_arr));
+            self.gpu.queue.write_buffer(&ms.segs_buf, 0, &k::tok_meta_bytes(&segs_arr));
+            self.gpu.queue.write_buffer(&ms.spans_buf, 0, &k::tok_meta_bytes(&spans_arr));
+            ms.def_reel.as_mut().filter(|(k0, _, _)| *k0 == key).and_then(|(_, r, cmd)| Some(cmd.take().unwrap_or_else(|| super::reels::commands(&self.gpu, r))))
+        };
+        let used_reel = play_reel.is_some();
+        let make_reel = self.gpu.reels && !used_reel && self.multislot.as_ref().unwrap().def_reel_seen.contains(&key);
+        if let Some(cmd) = play_reel {
+            self.gpu.submit_reel(cmd);
+        } else {
+            let enc = {
+                let ms = self.multislot.as_ref().unwrap();
+                let ms_enc = MsEnc {
+                    gpu: &self.gpu,
+                    pipes: &self.pipes,
+                    ms_layers: &ms.def_layers,
+                    layer: &self.layer,
+                    output_all: &self.output_all,
+                    events: &self.events,
+                    start_host: &self.start_host,
+                    cpu_in: &self.cpu_in,
+                    ple_in: &self.ple_in,
+                    hm: &self.hm,
+                    picked: &self.picked,
+                    x_host: &self.x_host,
+                    cpu_host: &self.cpu_host,
+                    logits_all: &self.logits_all,
+                    logits_into: self.logits_ram.as_ref().map_or(&self.logits_staging, |(b, _, _)| b),
+                    logits_ram_event: self.logits_ram.as_ref().map(|(_, _, e)| *e),
+                    argmax: argmax_only.then_some((&ms.argmax_s1, &ms.argmax_s2, ms.argmax_groups)),
+                    argmax_check: false,
+                    bar: self.cpu_bar.is_some(),
+                    hist: self.hist,
+                    layers,
+                    d,
+                    used,
+                    vocab,
+                    n_active,
+                };
+                ms_enc.encode(count)
+            };
+            self.gpu.submit([enc.finish()]);
+            let ms = self.multislot.as_mut().unwrap();
+            if !ms.def_reel_seen.contains(&key) {
+                ms.def_reel_seen.push(key);
+            }
+        }
+        let t_enc = t_all.elapsed().as_secs_f64() - t_rows;
+
+        let saved_still = self.still;
+        self.still = true;
+        let mut since = Instant::now();
+        let (res, next_reel_cmd, built_reel) = {
+            let ms = self.multislot.as_ref().unwrap();
+            let ms_enc = MsEnc {
+                gpu: &self.gpu,
+                pipes: &self.pipes,
+                ms_layers: &ms.def_layers,
+                layer: &self.layer,
+                output_all: &self.output_all,
+                events: &self.events,
+                start_host: &self.start_host,
+                cpu_in: &self.cpu_in,
+                ple_in: &self.ple_in,
+                hm: &self.hm,
+                picked: &self.picked,
+                x_host: &self.x_host,
+                cpu_host: &self.cpu_host,
+                logits_all: &self.logits_all,
+                logits_into: self.logits_ram.as_ref().map_or(&self.logits_staging, |(b, _, _)| b),
+                logits_ram_event: self.logits_ram.as_ref().map(|(_, _, e)| *e),
+                argmax: argmax_only.then_some((&ms.argmax_s1, &ms.argmax_s2, ms.argmax_groups)),
+                argmax_check: false,
+                bar: self.cpu_bar.is_some(),
+                hist: self.hist,
+                layers,
+                d,
+                used,
+                vocab,
+                n_active,
+            };
+            let cur_reel = ms.def_reel.as_ref().filter(|(k0, _, _)| *k0 == key).map(|(_, r, _)| r);
+            let mut cpu = cpu_view!(self);
+            std::thread::scope(|scope| {
+                let maker = scope.spawn(move || {
+                    if let Some(r) = cur_reel {
+                        (Some(super::reels::commands(ms_enc.gpu, r)), None)
+                    } else if make_reel {
+                        let built = ms_enc.acts(count).and_then(|acts| ms_enc.gpu.reel(acts));
+                        let cmd = built.as_ref().map(|r| super::reels::commands(ms_enc.gpu, r));
+                        (cmd, built)
+                    } else {
+                        (None, None)
+                    }
+                });
+                let res = (0..layers).try_for_each(|l| cpu.layer(l, count, &mut since));
+                let (nr, br) = maker.join().expect("def maker thread");
+                (res, nr, br)
+            })
+        };
+        self.still = saved_still;
+        let ms = self.multislot.as_mut().unwrap();
+        if let Some(br) = built_reel {
+            ms.def_reel = Some((key, br, next_reel_cmd));
+        } else if let Some(nr) = next_reel_cmd {
+            if let Some((k0, _, slot)) = ms.def_reel.as_mut() {
+                if *k0 == key {
+                    *slot = Some(nr);
+                }
+            }
+        }
+        res?;
+        let t_cpu = t_all.elapsed().as_secs_f64() - t_rows - t_enc;
+
+        let mut out = if !argmax_only { vec![0.0f32; count * vocab] } else { vec![] };
+        let mut ids = if argmax_only { vec![0u32; count] } else { vec![] };
+        match &self.logits_ram {
+            Some((_, at, event)) => {
+                self.gpu.wait_for_gpu(*event);
+                if !argmax_only {
+                    unsafe { std::ptr::copy_nonoverlapping(*at, out.as_mut_ptr() as *mut u8, count * vocab * 4) };
+                }
+            }
+            None => {
+                if !argmax_only {
+                    self.gpu.read(&[&self.logits_staging], |_, raw| {
+                        for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
+                            *dst = f32::from_le_bytes(chunk.try_into().unwrap());
+                        }
+                    });
+                } else {
+                    self.gpu.wait();
+                }
+            }
+        }
+        if argmax_only {
+            let ms = self.multislot.as_ref().unwrap();
+            for i in 0..count {
+                ids[i] = unsafe { std::ptr::read_volatile(ms.argmax_at.add(i * 2 + 1)) };
+            }
+        }
+        let t_read = t_all.elapsed().as_secs_f64() - t_rows - t_enc - t_cpu;
+        if std::env::var_os("KEYHOLE_MS_PROFILE").is_some() {
+            let ms = self.multislot.as_mut().unwrap();
+            ms.prof[0] += t_rows;
+            ms.prof[1] += t_enc;
+            ms.prof[2] += t_cpu;
+            ms.prof[3] += t_read;
+            ms.prof_n += 1;
+        }
+        Ok((out, ids))
     }
 }

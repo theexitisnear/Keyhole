@@ -1267,6 +1267,8 @@ pub fn command(args: &[String]) -> io::Result<()> {
             let verify_exact = args.iter().any(|a| a == "--verify");
             let pp_bench = args.iter().any(|a| a == "--pp-bench");
             let agent_sim = args.iter().any(|a| a == "--agent-sim");
+            let spec_verify = args.iter().any(|a| a == "--spec-verify");
+            let spec_bench = args.iter().any(|a| a == "--spec-bench");
             let pp_len = flag("--pp-len", 256);
             let prompt_bytes = std::fs::read(path(3))?;
             let prompt: Vec<u32> = prompt_bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
@@ -1278,6 +1280,178 @@ pub fn command(args: &[String]) -> io::Result<()> {
             if agent_sim {
                 let ssd_bound = args.iter().any(|a| a == "--ssd-bound");
                 return m.multislot_agent_sim(n_agents, fork_len, pp_len, gen_tokens, &prompt, ssd_bound);
+            }
+            if spec_verify {
+                // Verify Deferred-Commit DeltaNet bit-exactness across mixed acceptances & drafts!
+                let draft = flag("--draft", if n_agents <= 2 { 3 } else { 1 });
+                let k_len = 1 + draft;
+                let prefix = &prompt[..fork_len.min(prompt.len().saturating_sub(64))];
+                let cap_per = ((m.ctx.saturating_sub(prefix.len().next_multiple_of(4))) / n_agents) & !3;
+                // Acceptance schedule exercising acc=1 (total reject), partial, and full accept.
+                let rounds: Vec<Vec<usize>> = if n_agents == 2 && draft == 3 {
+                    vec![vec![1, 4], vec![3, 2], vec![2, 1], vec![4, 4], vec![1, 1]]
+                } else {
+                    vec![
+                        (0..n_agents).map(|i| if i % 2 == 0 { 1 } else { k_len }).collect(),
+                        (0..n_agents).map(|i| 1 + (i % k_len)).collect(),
+                        vec![k_len; n_agents],
+                        vec![1; n_agents],
+                    ]
+                };
+                let mut total_acc = vec![0usize; n_agents];
+                for r in &rounds {
+                    for (i, &a) in r.iter().enumerate() {
+                        total_acc[i] += a;
+                    }
+                }
+                // Build ground-truth solo tokens for each slot (greedy continuation after prefix + offset).
+                let offsets = [0usize, 13, 29, 47];
+                let mut solo_seq: Vec<Vec<u32>> = vec![vec![]; n_agents];
+                let mut solo_last_logits: Vec<Vec<f32>> = vec![vec![]; n_agents];
+                for i in 0..n_agents {
+                    m.reset();
+                    if !prefix.is_empty() {
+                        m.batch(prefix, false)?;
+                    }
+                    let seed = prompt[(prefix.len() + offsets[i % offsets.len()]) % prompt.len()];
+                    solo_seq[i].push(seed);
+                    let mut last = vec![];
+                    for _ in 0..total_acc[i] {
+                        let cur = *solo_seq[i].last().unwrap();
+                        last = m.step(cur)?.to_vec();
+                        solo_seq[i].push(most_likely(&last));
+                    }
+                    solo_last_logits[i] = last;
+                }
+                // Fork all slots and run deferred-commit verify rounds with mixed bogus/true drafts!
+                m.reset();
+                if !prefix.is_empty() {
+                    m.batch(prefix, false)?;
+                    let base0 = prefix.len().next_multiple_of(4);
+                    for i in 0..n_agents {
+                        m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                    }
+                } else {
+                    for i in 0..n_agents {
+                        m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                    }
+                }
+                let slots: Vec<usize> = (0..n_agents).collect();
+                let mut curs = vec![0usize; n_agents];
+                let mut all_ok = true;
+                let mut ms_last_logits: Vec<Vec<f32>> = vec![vec![]; n_agents];
+                for (ri, accs) in rounds.iter().enumerate() {
+                    let mut bufs: Vec<Vec<u32>> = vec![];
+                    for i in 0..n_agents {
+                        let mut v = Vec::with_capacity(k_len);
+                        for lt in 0..k_len {
+                            if lt < accs[i] {
+                                v.push(solo_seq[i][curs[i] + lt]);
+                            } else {
+                                // Intentionally wrong draft token to prove rollback does zero damage!
+                                v.push((solo_seq[i][curs[i] + lt.min(accs[i])] + 77 + ri as u32) % (m.vocab as u32));
+                            }
+                        }
+                        bufs.push(v);
+                    }
+                    let refs: Vec<&[u32]> = bufs.iter().map(|v| v.as_slice()).collect();
+                    let (logits, _) = m.multislot_verify(&slots, &refs, false)?;
+                    let mut off = 0usize;
+                    for i in 0..n_agents {
+                        for lt in 0..accs[i] {
+                            let row = &logits[(off + lt) * m.vocab..(off + lt + 1) * m.vocab];
+                            let got = most_likely(row);
+                            let exp = solo_seq[i][curs[i] + lt + 1];
+                            if got != exp {
+                                println!("  MISMATCH round={ri} slot={i} lt={lt}: got={got} exp={exp}");
+                                all_ok = false;
+                            }
+                            if ri + 1 == rounds.len() && lt + 1 == accs[i] {
+                                ms_last_logits[i] = row.to_vec();
+                            }
+                        }
+                        m.multislot_commit(i, &bufs[i][..accs[i]]);
+                        curs[i] += accs[i];
+                        off += k_len;
+                    }
+                }
+                for i in 0..n_agents {
+                    let max_diff = solo_last_logits[i].iter().zip(&ms_last_logits[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    let bit_eq = solo_last_logits[i].iter().zip(&ms_last_logits[i]).all(|(a, b)| a.to_bits() == b.to_bits());
+                    println!("spec-verify slot {i}: total_acc={} bit_exact={bit_eq} max_diff={max_diff:.3e}", total_acc[i]);
+                    if !bit_eq {
+                        all_ok = false;
+                    }
+                }
+                if !all_ok {
+                    return Err(io::Error::other("deferred-commit verify exactness check failed"));
+                }
+                println!("deferred-commit spec-verify OK: agents={n_agents} draft={draft} fork={fork_len} 100% bit-exact");
+                return Ok(());
+            }
+            if spec_bench {
+                let draft = flag("--draft", if n_agents <= 2 { 3 } else { 1 });
+                let k_len = 1 + draft;
+                let prefix = &prompt[..fork_len.min(prompt.len().saturating_sub(64))];
+                let cap_per = ((m.ctx.saturating_sub(prefix.len().next_multiple_of(4))) / n_agents) & !3;
+                m.reset();
+                if !prefix.is_empty() {
+                    m.batch(prefix, false)?;
+                    let base0 = prefix.len().next_multiple_of(4);
+                    for i in 0..n_agents {
+                        m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                    }
+                } else {
+                    for i in 0..n_agents {
+                        m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                    }
+                }
+                let slots: Vec<usize> = (0..n_agents).collect();
+                let mut bufs: Vec<Vec<u32>> = (0..n_agents)
+                    .map(|i| (0..k_len).map(|j| prompt[(prefix.len() + i * 13 + j) % prompt.len()]).collect())
+                    .collect();
+                // Warmup 4 passes (builds Reel on pass 2, warms caches).
+                for _ in 0..4 {
+                    let refs: Vec<&[u32]> = bufs.iter().map(|v| v.as_slice()).collect();
+                    let (_, ids) = m.multislot_verify(&slots, &refs, true)?;
+                    for i in 0..n_agents {
+                        m.multislot_commit(i, &bufs[i][..1]);
+                        bufs[i][0] = ids[i * k_len];
+                    }
+                }
+                // Reset profile counters before measured loop.
+                if let Some(ms) = m.multislot.as_mut() {
+                    ms.prof = [0.0; 4];
+                    ms.prof_n = 0;
+                }
+                let t0 = Instant::now();
+                for step_i in 0..gen_tokens {
+                    let refs: Vec<&[u32]> = bufs.iter().map(|v| v.as_slice()).collect();
+                    let (_, ids) = m.multislot_verify(&slots, &refs, true)?;
+                    // Simulate realistic mixed acceptance (avg = 1 + draft/2) to exercise catch-up replay!
+                    let acc = 1 + (step_i % (draft + 1));
+                    for i in 0..n_agents {
+                        m.multislot_commit(i, &bufs[i][..acc]);
+                        bufs[i][0] = ids[i * k_len + acc - 1];
+                    }
+                }
+                let dt = t0.elapsed().as_secs_f64();
+                let ms_pass = dt * 1000.0 / gen_tokens as f64;
+                let total_b = n_agents * k_len;
+                println!("spec-bench: agents={n_agents} draft={draft} B={total_b} steps={gen_tokens} time={dt:.3}s ms/pass={ms_pass:.2} (max_raw_tok/s={:.1})", (total_b * gen_tokens) as f64 / dt);
+                if std::env::var_os("KEYHOLE_MS_PROFILE").is_some() {
+                    if let Some(ms) = &m.multislot {
+                        let n = ms.prof_n.max(1) as f64;
+                        println!(
+                            "  spec profile (ms/pass): rows={:.2} enc={:.2} cpu_layers={:.2} wait_logits={:.2}",
+                            ms.prof[0] * 1000.0 / n,
+                            ms.prof[1] * 1000.0 / n,
+                            ms.prof[2] * 1000.0 / n,
+                            ms.prof[3] * 1000.0 / n,
+                        );
+                    }
+                }
+                return Ok(());
             }
             let cap_per = if verify_exact {
                 ((m.ctx.saturating_sub(fork_len.next_multiple_of(4))) / n_agents) & !3

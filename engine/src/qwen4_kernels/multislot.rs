@@ -7,6 +7,9 @@
 use super::*;
 
 pub const MAX_SLOTS: usize = 16;
+pub const MAX_DEF_SLOTS: usize = 4;
+pub const MAX_D: usize = 3;
+pub const MAX_SNAP: usize = MAX_D + 1;
 
 /// Per-token metadata uniform (`16` bytes each, `array<TokMeta, 16>`):
 /// - `slot_id`: physical slot index in `0..MAX_SLOTS`
@@ -407,6 +410,144 @@ pub fn attend_class_ms(base: String) -> String {
     let s = replace_place(&s);
     let s = swap(&s, "    let p = pp.pos + at;", "    let p = tmeta[at].logical_pos;");
     [MS_META, MS_SEG, &s].concat()
+}
+
+/// Deferred-commit `ple_x`: reads `hist` snapshot at `(slot_id * MAX_SNAP + prev_acc)` where
+/// `prev_acc` is packed into bits `8..16` of `tmeta[at].local_at`.
+/// Bindings: `[x, kv, norms, conv, hist_snap, gates, c, n, meta]`.
+pub fn ple_x_def_ms() -> String {
+    let base = ple_x();
+    let s = swap(
+        &base,
+        "@group(0) @binding(7) var<storage, read_write> n: array<f32>;   // [position][4][D]\n",
+        "@group(0) @binding(7) var<storage, read_write> n: array<f32>;   // [position][4][D]\n@group(0) @binding(8) var<uniform> tmeta: array<TokMeta, 16>;\n",
+    );
+    let s = swap(
+        &s,
+        "fn before(ch: u32, at: u32, back: u32) -> f32 {\n    if (at >= back) {\n        return c[(at - back) * 4u * D + ch];\n    }\n    return hist[(9u + at - back) * 4u * D + ch];\n}",
+        &format!(
+            "fn before(ch: u32, at: u32, back: u32) -> f32 {{\n    let m = tmeta[at];\n    let la = m.local_at & 0xffu;\n    let snap = (m.local_at >> 8u) & 0xffu;\n    if (la >= back) {{\n        return c[(at - back) * 4u * D + ch];\n    }}\n    return hist[((m.slot_id * {MAX_SNAP}u + snap) * 9u + 9u + la - back) * 4u * D + ch];\n}}"
+        ),
+    );
+    [MS_META, &s].concat()
+}
+
+/// Deferred-commit `ple_hist`: reads snapshot `sp.pad` (`prev_acc`) into registers before the
+/// loop, then writes snapshots `0..sp.count_t` (strictly per-channel, race-free).
+/// Bindings: `[hist_snap, c, spans]`.
+pub fn ple_hist_def_ms() -> String {
+    let base = ple_hist();
+    let s = swap(&base, "@group(0) @binding(0) var<uniform> pp: Pos;\n", "");
+    let s = swap(
+        &s,
+        "@group(0) @binding(2) var<storage, read> c: array<f32>;            // [position][4][D]\n",
+        "@group(0) @binding(2) var<storage, read> c: array<f32>;            // [position][4][D]\n@group(0) @binding(3) var<uniform> spans: array<SlotSpan, 16>;\n",
+    );
+    let s = swap(
+        &s,
+        "@group(0) @binding(1) var<storage, read_write> hist: array<f32>;   // [9][4 D]",
+        "@group(0) @binding(0) var<storage, read_write> hist: array<f32>;   // [slot][MAX_SNAP][9][4 D]",
+    );
+    let s = swap(&s, "@group(0) @binding(2)", "@group(0) @binding(1)");
+    let s = swap(&s, "@group(0) @binding(3)", "@group(0) @binding(2)");
+    let s = swap(
+        &s,
+        "    let ch = id.x;\n    let all = 4u * D;\n    if (ch >= all) {\n        return;\n    }\n    // Of the 9 + count values (hist, then the run's), the last 9.\n    var last: array<f32, 9>;\n    for (var k = 0u; k < 9u; k++) {\n        let at = pp.count + k;\n        if (at >= 9u) {\n            last[k] = c[(at - 9u) * all + ch]; // (an if: select would read both, one of them out of bounds)\n        } else {\n            last[k] = hist[at * all + ch];\n        }\n    }\n    for (var k = 0u; k < 9u; k++) {\n        hist[k * all + ch] = last[k];\n    }",
+        &format!(
+            "    let ch = id.x;\n    let all = 4u * D;\n    if (ch >= all) {{\n        return;\n    }}\n    let sp = spans[id.y];\n    let src_b = (sp.slot_id * {MAX_SNAP}u + sp.pad) * 9u * all;\n    var last: array<f32, 9>;\n    for (var k = 0u; k < 9u; k++) {{\n        last[k] = hist[src_b + k * all + ch];\n    }}\n    for (var lt = 0u; lt < sp.count_t; lt++) {{\n        let v = c[(sp.start_t + lt) * all + ch];\n        for (var k = 0u; k < 8u; k++) {{\n            last[k] = last[k + 1u];\n        }}\n        last[8] = v;\n        let dst_b = (sp.slot_id * {MAX_SNAP}u + lt) * 9u * all;\n        for (var k = 0u; k < 9u; k++) {{\n            hist[dst_b + k * all + ch] = last[k];\n        }}\n    }}"
+        ),
+    );
+    [MS_SPAN, &s].concat()
+}
+
+/// Deferred-commit `conv`: loads `(s0, s1, s2)` from snapshot `sp.pad` (`prev_acc`), runs
+/// `sp.count_t` positions, and writes snapshots `0..sp.count_t` (race-free per channel).
+/// Bindings: `[p, weight, conv_snap, u, spans]`.
+pub fn conv_def_ms() -> String {
+    let base = conv();
+    let s = swap(&base, RING, "");
+    let s = swap(&s, "@group(0) @binding(0) var<uniform> pp: Pos;\n", "");
+    let s = swap(&s, "@group(0) @binding(1)", "@group(0) @binding(0)");
+    let s = swap(&s, "@group(0) @binding(2)", "@group(0) @binding(1)");
+    let s = swap(&s, "@group(0) @binding(3)", "@group(0) @binding(2)");
+    let s = swap(&s, "@group(0) @binding(4)", "@group(0) @binding(3)");
+    let s = swap(
+        &s,
+        "@group(0) @binding(3) var<storage, read_write> u: array<f32>;       // [position][CHANNELS]\n",
+        "@group(0) @binding(3) var<storage, read_write> u: array<f32>;       // [position][CHANNELS]\n@group(0) @binding(4) var<uniform> spans: array<SlotSpan, 16>;\n",
+    );
+    let s = swap(
+        &s,
+        "    let old = ring_from(0u) * 3u * CHANNELS + c;\n    var s0 = state[old];\n    var s1 = state[old + CHANNELS];\n    var s2 = state[old + 2u * CHANNELS];\n    for (var t = 0u; t < pp.count; t++) {\n        let now = p[t * ROW + c];\n        let v = fma(weight[4u * c + 3u], now, fma(weight[4u * c + 2u], s2, fma(weight[4u * c + 1u], s1, weight[4u * c] * s0)));\n        u[t * CHANNELS + c] = v / (1.0 + exp(-v));\n        s0 = s1;\n        s1 = s2;\n        s2 = now;\n        if (t + 1u >= ring_first()) {\n            let left = ring_to(t) * 3u * CHANNELS + c;\n            state[left] = s0;\n            state[left + CHANNELS] = s1;\n            state[left + 2u * CHANNELS] = s2;\n        }\n    }",
+        &format!(
+            "    let sp = spans[id.y];\n    let old = (sp.slot_id * {MAX_SNAP}u + sp.pad) * 3u * CHANNELS + c;\n    var s0 = state[old];\n    var s1 = state[old + CHANNELS];\n    var s2 = state[old + 2u * CHANNELS];\n    for (var lt = 0u; lt < sp.count_t; lt++) {{\n        let t = sp.start_t + lt;\n        let now = p[t * ROW + c];\n        let v = fma(weight[4u * c + 3u], now, fma(weight[4u * c + 2u], s2, fma(weight[4u * c + 1u], s1, weight[4u * c] * s0)));\n        u[t * CHANNELS + c] = v / (1.0 + exp(-v));\n        s0 = s1;\n        s1 = s2;\n        s2 = now;\n        let dst = (sp.slot_id * {MAX_SNAP}u + lt) * 3u * CHANNELS + c;\n        state[dst] = s0;\n        state[dst + CHANNELS] = s1;\n        state[dst + 2u * CHANNELS] = s2;\n    }}"
+        ),
+    );
+    [MS_SPAN, &s].concat()
+}
+
+/// Deferred-commit `delta_relay_each`: zero duplication of the 70 MB/slot `S` matrix.
+/// `state[slot_id]` holds the last committed state `S_committed`. Each pass:
+/// 1) replays `sp.pad` (`prev_acc`) accepted draft tuples `(k_norm, v, beta, decay)` from `kvab`
+///    in registers (no `o` relay, no output write);
+/// 2) runs `lt = 0`: commits `S(0)` back to `state[slot_id]`;
+/// 3) runs `lt = 1..sp.count_t`: stays strictly in registers and saves `(k_norm, v, beta, decay)`
+///    into `kvab[slot_id, lt - 1]`.
+/// Bindings: `[u, p, a_neg, dt, gamma, state, out, spans, kvab]`.
+pub fn delta_def_ms(groups: usize) -> String {
+    assert!(groups >= 2 && 128 % groups == 0 && groups <= 8, "groups of a column: 2, 4 or 8");
+    let rows = 128 / groups;
+    let lines = |each: &dyn Fn(usize) -> String| (0..rows).map(each).collect::<String>();
+    let base = delta_relay_each(groups);
+    let s = swap(&base, RING, "");
+    let s = swap(&s, "@group(0) @binding(0) var<uniform> pp: Pos;\n", "");
+    let s = swap(&s, "@group(0) @binding(1)", "@group(0) @binding(0)");
+    let s = swap(&s, "@group(0) @binding(2)", "@group(0) @binding(1)");
+    let s = swap(&s, "@group(0) @binding(3)", "@group(0) @binding(2)");
+    let s = swap(&s, "@group(0) @binding(4)", "@group(0) @binding(3)");
+    let s = swap(&s, "@group(0) @binding(5)", "@group(0) @binding(4)");
+    let s = swap(&s, "@group(0) @binding(6)", "@group(0) @binding(5)");
+    let s = swap(&s, "@group(0) @binding(7)", "@group(0) @binding(6)");
+    let s = swap(
+        &s,
+        "@group(0) @binding(6) var<storage, read_write> out: array<f32>;    // [position][VALUES][DK]: ô\n",
+        "@group(0) @binding(6) var<storage, read_write> out: array<f32>;    // [position][VALUES][DK]: ô\n@group(0) @binding(7) var<uniform> spans: array<SlotSpan, 16>;\n@group(0) @binding(8) var<storage, read_write> kvab: array<f32>;\n",
+    );
+    let kv_catchup = lines(&|r| format!("                kv = fma(c{r} * decay, ks[b + {r}u], kv);\n"));
+    let upd_catchup = lines(&|r| format!("        c{r} = fma(ks[b + {r}u] * (v - kv), beta, c{r} * decay);\n"));
+    let catchup = format!(
+        "    let sp = spans[group.y];\n    let s0 = sp.slot_id * VALUES * DK * DK + j * DK * DK + t;\n    let kvab_stride = (KEYS + VALUES) * DK + 2u * VALUES;\n    // Catch-up: apply prev_acc accepted speculative tuples strictly in registers.\n    for (var pt = 0u; pt < sp.pad; pt++) {{\n        let kb = (sp.slot_id * {MAX_D}u + pt) * kvab_stride;\n        if (li < DK) {{\n            ks[t] = kvab[kb + i * DK + t];\n        }}\n        let beta = kvab[kb + (KEYS + VALUES) * DK + j];\n        let decay = kvab[kb + (KEYS + VALUES) * DK + VALUES + j];\n        workgroupBarrier();\n        var kv = 0.0;\n        for (var s = 0u; s < GROUPS; s++) {{\n            if (g == s) {{\n                if (s > 0u) {{\n                    kv = relay[t];\n                }}\n{kv_catchup}                relay[t] = kv;\n            }}\n            workgroupBarrier();\n        }}\n        kv = relay[t];\n        let v = kvab[kb + KEYS * DK + j * DK + t];\n{upd_catchup}        workgroupBarrier();\n    }}\n"
+    );
+    let s = swap(
+        &s,
+        "    let s0 = ring_from(0u) * VALUES * DK * DK + j * DK * DK + t;\n",
+        &catchup,
+    );
+    // Note: in `catchup`, `var c0..` are loaded right AFTER `s0` in `DELTA_RELAY`!
+    // Move LOAD before catch-up by replacing cleanly:
+    let load_block = lines(&|r| format!("    var c{r} = state[s0 + (b + {r}u) * DK];\n"));
+    let s = swap(&s, &format!("{catchup}{load_block}"), &format!("    let sp = spans[group.y];\n    let s0 = sp.slot_id * VALUES * DK * DK + j * DK * DK + t;\n{load_block}{}", &catchup[catchup.find("    let kvab_stride").unwrap()..]));
+    let save_kvab = format!(
+        "        let v = u[ub + (2u * KEYS + j) * DK + t];\n        if (lt > 0u && lt <= {MAX_D}u) {{\n            let kb = (sp.slot_id * {MAX_D}u + (lt - 1u)) * kvab_stride;\n            if (li < DK) {{\n                if (j < KEYS) {{\n                    kvab[kb + j * DK + t] = u[ub + (KEYS + j) * DK + t] * inverseSqrt(total(li, 0.0) + 1.0); // placeholder replaced below\n                }}\n            }}\n        }}\n"
+    );
+    let _ = save_kvab;
+    let s = swap(
+        &s,
+        "        let v = u[ub + (2u * KEYS + j) * DK + t];",
+        &format!(
+            "        let v = u[ub + (2u * KEYS + j) * DK + t];\n        if (lt > 0u && lt <= {MAX_D}u) {{\n            let kb = (sp.slot_id * {MAX_D}u + (lt - 1u)) * kvab_stride;\n            if (li < DK) {{\n                kvab[kb + KEYS * DK + j * DK + t] = v;\n                if (j < KEYS) {{\n                    kvab[kb + j * DK + t] = ks[t];\n                }}\n            }}\n            if (li == 0u) {{\n                kvab[kb + (KEYS + VALUES) * DK + j] = beta;\n                kvab[kb + (KEYS + VALUES) * DK + VALUES + j] = decay;\n            }}\n        }}"
+        ),
+    );
+    let s = swap(
+        &s,
+        "    for (var at = 0u; at < pp.count; at++) {\n        let s1 = ring_to(at) * VALUES * DK * DK + j * DK * DK + t;",
+        "    for (var lt = 0u; lt < sp.count_t; lt++) {\n        let at = sp.start_t + lt;\n        let s1 = s0;",
+    );
+    // Commit ONLY at lt == 0!
+    let s = swap(&s, "if (at + 1u >= ring_first()) {", "if (lt == 0u) {");
+    // Fix the `if (j < KEYS)` key head copy: `ks[t]` is key head `i = j % KEYS`, NOT `j` — use `i` and guard `j < KEYS` since `0..KEYS` covers every `i`!
+    let s = swap(&s, "kvab[kb + j * DK + t] = ks[t];", "kvab[kb + i * DK + t] = ks[t];");
+    [MS_SPAN, &s].concat()
 }
 
 /// Pass-1 tile width for `argmax_s1_ms`: 256 threads × 4 elements each = 1024 vocab rows/workgroup.

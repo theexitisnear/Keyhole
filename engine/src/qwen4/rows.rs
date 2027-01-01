@@ -772,6 +772,14 @@ impl Qwen4 {
 
     /// Fetches embeddings and n-grams for a coalesced multi-slot PP chunk in one parallel batch.
     pub(super) fn rows_multislot_pp(&mut self, all_tokens: &[u32], all_grams: &[Gram]) -> io::Result<(Vec<f32>, Vec<f32>)> {
+        let embeddings = self.rows_multislot_grams_ask(all_tokens, all_grams)?;
+        let ngram = self.rows_take()?;
+        Ok((embeddings, ngram))
+    }
+
+    /// Fetches embeddings for `all_tokens` and issues `all_grams` n-gram reads asynchronously
+    /// so `cpu_part` overlaps them behind layer 0 (`hist.0 == 1`).
+    pub(super) fn rows_multislot_grams_ask(&mut self, all_tokens: &[u32], all_grams: &[Gram]) -> io::Result<Vec<f32>> {
         let d = self.d;
         let len = self.embed_len();
         let mut embeddings = Vec::with_capacity(all_tokens.len() * d);
@@ -789,8 +797,7 @@ impl Qwen4 {
         }
         *self.ngram_reader().ahead.lock().unwrap() = None;
         self.ngram_reader().ask(&self.ngram, all_grams, false);
-        let ngram = self.rows_take()?;
-        Ok((embeddings, ngram))
+        Ok(embeddings)
     }
 
     /// Fetches embeddings for `tokens` (one per active slot) and kicks off ALL `N` slots'
