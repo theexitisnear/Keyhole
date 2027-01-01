@@ -512,6 +512,7 @@ mod served; // what the server asks of the model (model.rs)
 mod few; // the logits a pick needs, into RAM
 mod kvram; // old positions' keys and values in RAM (KEYHOLE_KVRAM)
 mod multislot; // multi-slot lockstep TG (KEYHOLE_AGENTS)
+mod scheduler; // multi-agent scheduler & elastic KV slab pool
 mod foresight; // run --foresight: h′, picks and VRAM's experts of every written position, for lab/foresight.py
 mod twin; // two sets of kernel shapes in one load, run in turn (engine tune's verdict)
 
@@ -526,6 +527,7 @@ use batch::Grouped;
 use rows::{early, Next, PAGE, RowReads, Ngram, Rows};
 pub use keep::Stay;
 pub use multislot::SlotState;
+pub use scheduler::{Agent, AgentPhase, KvArena, KvLease, SchedConfig, SchedStats, SLAB_TOKENS, recommended_draft};
 pub(crate) use keep::{goes_on_from, serial};
 pub use park::Parked;
 pub use saved::{Piece, Plan, Saved, CHUNK};

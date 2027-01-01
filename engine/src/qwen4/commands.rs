@@ -1266,6 +1266,7 @@ pub fn command(args: &[String]) -> io::Result<()> {
             let fork_len = flag("--fork", 0);
             let verify_exact = args.iter().any(|a| a == "--verify");
             let pp_bench = args.iter().any(|a| a == "--pp-bench");
+            let agent_sim = args.iter().any(|a| a == "--agent-sim");
             let pp_len = flag("--pp-len", 256);
             let prompt_bytes = std::fs::read(path(3))?;
             let prompt: Vec<u32> = prompt_bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
@@ -1273,6 +1274,10 @@ pub fn command(args: &[String]) -> io::Result<()> {
             m.still = true;
             if m.multislot_slots() < n_agents {
                 return Err(io::Error::other(format!("set KEYHOLE_AGENTS={n_agents} (loaded {})", m.multislot_slots())));
+            }
+            if agent_sim {
+                let ssd_bound = args.iter().any(|a| a == "--ssd-bound");
+                return m.multislot_agent_sim(n_agents, fork_len, pp_len, gen_tokens, &prompt, ssd_bound);
             }
             let cap_per = if verify_exact {
                 ((m.ctx.saturating_sub(fork_len.next_multiple_of(4))) / n_agents) & !3
