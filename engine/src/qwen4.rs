@@ -511,6 +511,7 @@ mod commands; // the engine's commands
 mod served; // what the server asks of the model (model.rs)
 mod few; // the logits a pick needs, into RAM
 mod kvram; // old positions' keys and values in RAM (KEYHOLE_KVRAM)
+mod multislot; // multi-slot lockstep TG (KEYHOLE_AGENTS)
 mod foresight; // run --foresight: h′, picks and VRAM's experts of every written position, for lab/foresight.py
 mod twin; // two sets of kernel shapes in one load, run in turn (engine tune's verdict)
 
@@ -524,6 +525,7 @@ use room::{Lend, leaves, lenders, deal_lent};
 use batch::Grouped;
 use rows::{early, Next, PAGE, RowReads, Ngram, Rows};
 pub use keep::Stay;
+pub use multislot::SlotState;
 pub(crate) use keep::{goes_on_from, serial};
 pub use park::Parked;
 pub use saved::{Piece, Plan, Saved, CHUNK};
@@ -1570,6 +1572,7 @@ pub struct Qwen4 {
     scores: Option<crate::scores::Scores>, // with KEYHOLE_SCORES: the router's best experts, written (scores.rs)
     watch: Option<Watch>, // with KEYHOLE_BUDGET: a line a second of VRAM and of the tokens written
     kvram: Option<kvram::KvRam>, // with KEYHOLE_KVRAM: old positions' keys and values in RAM (kvram.rs)
+    multislot: Option<multislot::MultiSlot>, // with KEYHOLE_AGENTS: multi-slot lockstep TG (multislot.rs)
     /// `engine dump` (commands.rs `dump`): a staging buffer the head's catch-up runs copy the model's residual rows into,
     /// a row of position p at (p - the first position) rows from its start, and that first position.
     dump: Option<(wgpu::Buffer, usize)>,

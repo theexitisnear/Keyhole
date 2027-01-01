@@ -1980,7 +1980,8 @@ impl Qwen4 {
         output.extend(few_jobs(true, &logits_buffer));
         // The same for every position of a short run (`step_inner`), on the run's own rows: the
         // write-back then leaves in x each position's residual after the last layer.
-        let short = longest_run.min(max);
+        let ms_agents = std::env::var("KEYHOLE_AGENTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(k::MAX_SLOTS);
+        let short = longest_run.max(ms_agents).min(SHORT).min(max);
         let logits_all = floats(short * vocab);
         let mut output_all = vec![
             job2(after_moe, &[&x, &fsh, &route_out, &moe_gpu, &cpu_in, &w_ffn, &out_norm, &n], [streams_; 2], Per::Y),
@@ -2914,6 +2915,44 @@ impl Qwen4 {
             }
         }
         let (start_host, start_out) = gpu.host((short * 2 * d) as u64 * 4, false);
+        let multislot = match std::env::var("KEYHOLE_AGENTS").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n > 0) {
+            Some(n_slots) => {
+                if one_copy || conv_in {
+                    return Err(io::Error::other("KEYHOLE_AGENTS does not support KEYHOLE_REPLAY/KEYHOLE_CONV_IN yet (run with draft=0)"));
+                }
+                let spec = super::multislot::MsSpec {
+                    ple_x,
+                    ple_hist,
+                    conv,
+                    delta,
+                    idx_prep,
+                    idx_pool,
+                    idx_scores: std::iter::once(idx_scores).chain(idx_scores_short).collect(),
+                    idx_select,
+                    prep,
+                    attend_scores,
+                    attend_class,
+                    score_row,
+                    blocks,
+                    heads,
+                    kv,
+                    values,
+                    channels,
+                    row,
+                    dk,
+                    keys: z.keys,
+                    eps,
+                    dd,
+                    raw_ring,
+                    kv16,
+                    delta_groups: sets[0].step.number("delta").unwrap_or(4),
+                    attend_scores_src: scores_source[0].0.clone(),
+                    attend_class_src: class_source[0].0.clone(),
+                };
+                Some(super::multislot::build(&gpu, &mut pipes, &mut kinds, &mut labels, &layer, &bound.borrow(), &spec, n_slots)?)
+            }
+            None => None,
+        };
         let (mask_host, mask_out) = gpu.host(layers as u64 * MASKS, false);
         let (moved_host, moved_out, moved_raw) = gpu.host_raw((moved_room * one) as u64, false);
         // Where the moves' leavers go back into RAM from (`Back`): memory the CPU caches, as it reads it.
@@ -3132,6 +3171,7 @@ impl Qwen4 {
             ahead: vec![],
             reels: Default::default(),
             kvram,
+            multislot,
             dump: None,
             gpu,
         };

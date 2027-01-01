@@ -153,7 +153,7 @@ fn run() -> io::Result<()> {
         keyhole_engine::sources::use_ple(Path::new(file)).map_err(|e| if starts { cli::open::own_error(&args, Path::new(&args[1]), e) } else { e })?;
     }
     // The commands that run a model are its own (qwen4/commands.rs, glimmer/commands.rs, nemo/commands.rs); the text side goes on below.
-    if args.len() >= 2 && ["verify", "run", "against", "back", "timing", "mtp", "dump"].contains(&args[0].as_str()) && keyhole_engine::qwen4::runs(Path::new(&args[1]))? {
+    if args.len() >= 2 && ["verify", "run", "against", "back", "timing", "mtp", "dump", "multislot"].contains(&args[0].as_str()) && keyhole_engine::qwen4::runs(Path::new(&args[1]))? {
         return keyhole_engine::qwen4::command(&args);
     }
     if args.len() >= 2 && keyhole_engine::glimmer::COMMANDS.contains(&args[0].as_str()) && keyhole_engine::glimmer::runs(Path::new(&args[1]))? {

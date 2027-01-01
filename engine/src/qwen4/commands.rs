@@ -1259,6 +1259,175 @@ pub fn command(args: &[String]) -> io::Result<()> {
         ("back", n) if n >= 4 => back(args, path(2), path(3), flag("--tokens", 16), flag("--ctx", 0)),
         ("mtp", n) if n >= 5 => mtp(args, path(2), path(3), path(4)),
         ("dump", n) if n >= 5 => dump(args, path(2), path(3), path(4)),
+        ("multislot", n) if n >= 4 => {
+            let n_agents = flag("--agents", 4);
+            let gen_tokens = flag("--tokens", 64);
+            let ctx = flag("--ctx", 32768);
+            let fork_len = flag("--fork", 0);
+            let verify_exact = args.iter().any(|a| a == "--verify");
+            let prompt_bytes = std::fs::read(path(3))?;
+            let prompt: Vec<u32> = prompt_bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+            let mut m = open(args, path(2), ctx, 1024)?;
+            m.still = true;
+            if m.multislot_slots() < n_agents {
+                return Err(io::Error::other(format!("set KEYHOLE_AGENTS={n_agents} (loaded {})", m.multislot_slots())));
+            }
+            let cap_per = if verify_exact {
+                ((m.ctx.saturating_sub(fork_len.next_multiple_of(4))) / n_agents) & !3
+            } else {
+                flag("--cap", 512).min((m.ctx.saturating_sub(fork_len.next_multiple_of(4))) / n_agents) & !3
+            };
+            assert!(cap_per >= 128, "context too small for {n_agents} agents");
+            let offsets = [0usize, 13, 29, 47, 61, 83, 107, 131, 157, 179, 199, 223, 241, 263, 281, 307];
+            let lens = [7usize, 11, 15, 19, 9, 13, 17, 21, 5, 8, 12, 16, 6, 10, 14, 18];
+            let slot_ids: Vec<usize> = (0..n_agents).collect();
+
+            if verify_exact {
+                // Build N diverse prompts (with optional shared prefix of length fork_len, incl. non-multiples of 4!).
+                let prefix = &prompt[..fork_len.min(prompt.len().saturating_sub(64))];
+                let seqs: Vec<Vec<u32>> = (0..n_agents)
+                    .map(|i| {
+                        let off = (prefix.len() + offsets[i % offsets.len()]) % prompt.len().saturating_sub(lens[i % lens.len()] + 1);
+                        let tail = &prompt[off..off + lens[i % lens.len()]];
+                        prefix.iter().chain(tail.iter()).copied().collect()
+                    })
+                    .collect();
+                let mut solo_logits: Vec<Vec<f32>> = Vec::with_capacity(n_agents);
+                let mut solo_tokens: Vec<Vec<u32>> = Vec::with_capacity(n_agents);
+                for i in 0..n_agents {
+                    m.reset();
+                    let mut last = vec![];
+                    for &t in &seqs[i] {
+                        last = m.step(t)?.to_vec();
+                    }
+                    let mut toks = vec![most_likely(&last)];
+                    for _ in 1..gen_tokens {
+                        last = m.step(*toks.last().unwrap())?.to_vec();
+                        toks.push(most_likely(&last));
+                    }
+                    solo_logits.push(last);
+                    solo_tokens.push(toks);
+                }
+
+                // Multi-slot fork (if fork_len > 0) or reset.
+                m.reset();
+                if !prefix.is_empty() {
+                    m.batch(prefix, false)?;
+                    let base0 = prefix.len().next_multiple_of(4);
+                    for i in 0..n_agents {
+                        m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                    }
+                } else {
+                    for i in 0..n_agents {
+                        m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                    }
+                }
+                // Feed each slot's private prompt tokens one by one in lockstep (using dummy pad token when shorter).
+                let start = prefix.len();
+                let max_pl = seqs.iter().map(|s| s.len() - start).max().unwrap_or(0);
+                let mut ms_tokens: Vec<Vec<u32>> = vec![vec![]; n_agents];
+                let mut ms_last_logits: Vec<Vec<f32>> = vec![vec![]; n_agents];
+                // Track per-slot generation index (each slot starts generating right after its own prompt!).
+                let mut next_tok: Vec<u32> = vec![0; n_agents];
+                let total_steps = max_pl + gen_tokens;
+                for step_i in 0..total_steps {
+                    let mut active_s = vec![];
+                    let mut active_t = vec![];
+                    for i in 0..n_agents {
+                        let plen = seqs[i].len() - start;
+                        if step_i < plen {
+                            active_s.push(i);
+                            active_t.push(seqs[i][start + step_i]);
+                        } else if step_i < plen + gen_tokens {
+                            active_s.push(i);
+                            active_t.push(next_tok[i]);
+                        }
+                    }
+                    let logits = m.multislot_step(&active_s, &active_t)?;
+                    for (k, &i) in active_s.iter().enumerate() {
+                        let plen = seqs[i].len() - start;
+                        let row = &logits[k * m.vocab..(k + 1) * m.vocab];
+                        if step_i + 1 >= plen && ms_tokens[i].len() < gen_tokens {
+                            let best = most_likely(row);
+                            ms_tokens[i].push(best);
+                            next_tok[i] = best;
+                            if ms_tokens[i].len() == gen_tokens {
+                                ms_last_logits[i] = row.to_vec();
+                            }
+                        }
+                    }
+                }
+                let mut all_ok = true;
+                for i in 0..n_agents {
+                    let max_diff = solo_logits[i].iter().zip(&ms_last_logits[i]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+                    let bit_eq = solo_logits[i].iter().zip(&ms_last_logits[i]).all(|(a, b)| a.to_bits() == b.to_bits());
+                    let tok_eq = solo_tokens[i] == ms_tokens[i];
+                    println!("slot {i}: plen={} bit_exact={bit_eq} tok_exact={tok_eq} max_diff={max_diff:.3e}", seqs[i].len());
+                    if !bit_eq || !tok_eq {
+                        all_ok = false;
+                        if let Some((p, (a, b))) = solo_tokens[i].iter().zip(&ms_tokens[i]).enumerate().find(|(_, (a, b))| a != b) {
+                            println!("  first token diff at gen[{p}]: solo={a} ms={b}");
+                        }
+                    }
+                }
+                if !all_ok {
+                    return Err(io::Error::other("multi-slot exactness check failed"));
+                }
+                println!("multislot verify OK: {n_agents} slots (fork={fork_len}) 100% bit-exact");
+                return Ok(());
+            }
+
+            // Throughput benchmark: optional shared prefix + lockstep decode of `gen_tokens` steps.
+            m.reset();
+            let prefix = &prompt[..fork_len.min(prompt.len().saturating_sub(16))];
+            if !prefix.is_empty() {
+                m.batch(prefix, false)?;
+                let base0 = prefix.len().next_multiple_of(4);
+                for i in 0..n_agents {
+                    m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                }
+            } else {
+                for i in 0..n_agents {
+                    m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                }
+            }
+            let mut toks: Vec<u32> = (0..n_agents).map(|i| prompt[(prefix.len() + i) % prompt.len()]).collect();
+            // Warmup 4 lockstep passes
+            for _ in 0..4 {
+                let logits = m.multislot_step(&slot_ids, &toks)?;
+                for i in 0..n_agents {
+                    toks[i] = most_likely(&logits[i * m.vocab..(i + 1) * m.vocab]);
+                }
+            }
+            let t0 = Instant::now();
+            for _ in 0..gen_tokens {
+                let logits = m.multislot_step(&slot_ids, &toks)?;
+                for i in 0..n_agents {
+                    toks[i] = most_likely(&logits[i * m.vocab..(i + 1) * m.vocab]);
+                }
+            }
+            let dt = t0.elapsed().as_secs_f64();
+            let agg = (n_agents * gen_tokens) as f64 / dt;
+            let per = gen_tokens as f64 / dt;
+            let ms_pass = dt * 1000.0 / gen_tokens as f64;
+            println!("multislot bench: agents={n_agents} fork={fork_len} steps={gen_tokens} time={dt:.3}s ms/pass={ms_pass:.2} agg={agg:.2} tok/s per_agent={per:.2} tok/s");
+            if std::env::var_os("KEYHOLE_MS_PROFILE").is_some() {
+                if let Some(ms) = &m.multislot {
+                    let n = ms.prof_n.max(1) as f64;
+                    println!(
+                        "  ms profile (ms/pass): rows={:.2} enc={:.2} cpu_layers={:.2} wait_logits={:.2} | vram={} ram={} ssd={}",
+                        ms.prof[0] * 1000.0 / n,
+                        ms.prof[1] * 1000.0 / n,
+                        ms.prof[2] * 1000.0 / n,
+                        ms.prof[3] * 1000.0 / n,
+                        m.stats.from_vram,
+                        m.stats.from_ram,
+                        m.stats.from_ssd,
+                    );
+                }
+            }
+            Ok(())
+        }
         ("timing", n) if n >= 3 => {
             let mut m = open(args, path(2), flag("--ctx", 4096), 1)?;
             println!("{}", m.gpu.name);

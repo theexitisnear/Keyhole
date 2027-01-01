@@ -770,9 +770,40 @@ impl Qwen4 {
         before
     }
 
+    /// Fetches embeddings for `tokens` (one per active slot) and kicks off ALL `N` slots'
+    /// n-gram reads in a single parallel batch (using each slot's own `befores[i]`) without
+    /// waiting for them, so `cpu_part` overlaps them behind layer 0 (`hist.0 == 1`).
+    pub(super) fn rows_multislot_ask(&mut self, tokens: &[u32], befores: &[[Option<u32>; 2]]) -> io::Result<Vec<f32>> {
+        let d = self.d;
+        let len = self.embed_len();
+        let mut embeddings = Vec::with_capacity(tokens.len() * d);
+        if self.table.is_empty() && std::env::var_os("KEYHOLE_TABLE").is_some_and(|v| v == "1") {
+            self.table = self.embed_table()?;
+        }
+        if self.table.is_empty() {
+            let asks: Vec<_> = tokens.iter().map(|&t| (self.embedding + t as u64 * len as u64, len)).collect();
+            self.row_reads.start(&asks);
+            self.row_reads.finish()?.chunks_exact(len).for_each(|row| embeddings.extend(self.embed_row(row)));
+        } else {
+            for &t in tokens {
+                let row = &self.table[t as usize * len..][..len];
+                embeddings.extend(self.embed_row(row));
+            }
+        }
+        let mut all_grams = Vec::with_capacity(2 * tokens.len());
+        for (&tok, &bef) in tokens.iter().zip(befores) {
+            let (grams, _) = self.grams_after(&[tok], bef);
+            all_grams.extend(grams);
+        }
+        // Clear any stale read-ahead state and issue all N slots' n-grams in one parallel batch.
+        *self.ngram_reader().ahead.lock().unwrap() = None;
+        self.ngram_reader().ask(&self.ngram, &all_grams, false);
+        Ok(embeddings)
+    }
+
     /// The n-grams of these tokens after the context `before`, two a token (its two tokens' and its three tokens'), and
     /// the context after them.
-    fn grams_after(&self, tokens: &[u32], before: [Option<u32>; 2]) -> (Vec<Gram>, [Option<u32>; 2]) {
+    pub(super) fn grams_after(&self, tokens: &[u32], before: [Option<u32>; 2]) -> (Vec<Gram>, [Option<u32>; 2]) {
         let (ng, mut before) = (&self.ngram, before);
         let mut grams = Vec::with_capacity(2 * tokens.len());
         for &token in tokens {
