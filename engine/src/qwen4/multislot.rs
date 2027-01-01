@@ -66,6 +66,8 @@ pub(super) struct MsSpec {
     pub(super) delta_groups: usize,
     pub(super) attend_scores_src: String,
     pub(super) attend_class_src: String,
+    pub(super) logits_all: Buffer,
+    pub(super) vocab: usize,
 }
 
 /// How a job in `MsLayer` determines its dispatch count:
@@ -110,8 +112,17 @@ pub(super) struct MultiSlot {
     pub(super) ahead: Option<(usize, wgpu::CommandEncoder)>,
     /// Cached Vulkan reel for `count` (replaces wgpu recording + overlaps shared expert beside picks/VRAM experts).
     pub(super) reel: Option<(usize, crate::reel::Reel, Option<wgpu::CommandBuffer>)>,
-    /// Counts how many times a given `count` has run through wgpu so wgpu sees all buffers before reel playback.
-    pub(super) reel_seen: Vec<usize>,
+    /// Cached Vulkan reel for greedy `multislot_step_argmax`.
+    pub(super) reel_argmax: Option<(usize, crate::reel::Reel, Option<wgpu::CommandBuffer>)>,
+    /// Counts how many times a given `(count, argmax_only)` has run through wgpu so wgpu sees all buffers before reel playback.
+    pub(super) reel_seen: Vec<(usize, bool)>,
+    /// 2-pass exact GPU argmax matching `crate::sampling::most_likely`.
+    pub(super) argmax_s1: Job,
+    pub(super) argmax_s2: Job,
+    pub(super) argmax_groups: u32,
+    #[allow(dead_code)] // kept alive: GPU writes `argmax_at` into it
+    pub(super) argmax_ram: Buffer,
+    pub(super) argmax_at: *const u32,
 }
 
 /// Borrowed GPU resources needed by the maker thread to pre-encode the next `multislot_step`.
@@ -132,6 +143,8 @@ struct MsEnc<'a> {
     logits_all: &'a Buffer,
     logits_into: &'a Buffer,
     logits_ram_event: Option<vk::Event>,
+    argmax: Option<(&'a Job, &'a Job, u32)>,
+    argmax_check: bool,
     bar: bool,
     hist: (usize, usize),
     layers: usize,
@@ -202,8 +215,18 @@ impl MsEnc<'_> {
         {
             let mut pass = enc.begin_compute_pass(&Default::default());
             dispatch(&mut pass, self.pipes, self.output_all, count);
+            if let Some((s1, s2, groups)) = self.argmax {
+                pass.set_pipeline(&self.pipes[s1.kernel]);
+                pass.set_bind_group(0, &s1.bind, &[]);
+                pass.dispatch_workgroups(groups, count as u32, 1);
+                pass.set_pipeline(&self.pipes[s2.kernel]);
+                pass.set_bind_group(0, &s2.bind, &[]);
+                pass.dispatch_workgroups(count as u32, 1, 1);
+            }
         }
-        enc.copy_buffer_to_buffer(self.logits_all, 0, self.logits_into, 0, (count * self.vocab * 4) as u64);
+        if self.argmax.is_none() || self.argmax_check {
+            enc.copy_buffer_to_buffer(self.logits_all, 0, self.logits_into, 0, (count * self.vocab * 4) as u64);
+        }
         if let Some(event) = self.logits_ram_event {
             self.gpu.signal_cpu(&mut enc, event);
         }
@@ -275,7 +298,13 @@ impl MsEnc<'_> {
             }
         }
         list_jobs(&mut acts, self.output_all);
-        acts.push(copy(self.logits_all, 0, self.logits_into, 0, (count * self.vocab * 4) as u64));
+        if let Some((s1, s2, groups)) = self.argmax {
+            acts.push(Act::Run(self.pipes[s1.kernel].clone(), s1.bind.clone(), [groups, count as u32, 1]));
+            acts.push(Act::Run(self.pipes[s2.kernel].clone(), s2.bind.clone(), [count as u32, 1, 1]));
+        }
+        if self.argmax.is_none() || self.argmax_check {
+            acts.push(copy(self.logits_all, 0, self.logits_into, 0, (count * self.vocab * 4) as u64));
+        }
         acts.push(Act::Signal(logits_set, false));
         Some(acts)
     }
@@ -355,6 +384,9 @@ pub(super) fn build(
         "attention",
         (k::attend_group_ms(spec.attend_group_src.clone()), vec![("HEADS", f(spec.heads)), ("KV", f(spec.kv)), ("BUDGET", f(spec.blocks))]),
     );
+    let argmax_groups = spec.vocab.div_ceil(k::ARGMAX_TILE) as u32;
+    let ms_argmax_s1 = make("argmax", (k::argmax_s1_ms(), vec![("VOCAB", f(spec.vocab)), ("GROUPS", f(argmax_groups as usize))]));
+    let ms_argmax_s2 = make("argmax", (k::argmax_s2_ms(), vec![("GROUPS", f(argmax_groups as usize))]));
 
     let meta_buf = gpu.buffer((k::MAX_SLOTS * 16) as u64, BufferUsages::UNIFORM | BufferUsages::COPY_DST);
     let pp_meta_buf = gpu.buffer((spec.made.max(k::MAX_SLOTS) * 16) as u64, BufferUsages::STORAGE | BufferUsages::COPY_DST);
@@ -489,6 +521,11 @@ pub(super) fn build(
         ms_layers.push(MsLayer { mixer, rest, pp_mixer, pp_rest });
     }
 
+    let argmax_partial = floats(k::MAX_SLOTS * argmax_groups as usize * 2);
+    let (argmax_ram, argmax_at) = gpu.host_storage((k::MAX_SLOTS * 8) as u64, true);
+    let argmax_s1 = mk_job(ms_argmax_s1, &[&spec.logits_all, &argmax_partial], [argmax_groups, 1, 1], Per::None);
+    let argmax_s2 = mk_job(ms_argmax_s2, &[&argmax_partial, &argmax_ram], [1, 1, 1], Per::None);
+
     let ms = MultiSlot {
         n_slots,
         slots: vec![
@@ -510,7 +547,13 @@ pub(super) fn build(
         prof_n: 0,
         ahead: None,
         reel: None,
+        reel_argmax: None,
         reel_seen: vec![],
+        argmax_s1,
+        argmax_s2,
+        argmax_groups,
+        argmax_ram,
+        argmax_at: argmax_at as *const u32,
     };
     println!(
         "  multi-slot enabled (KEYHOLE_AGENTS={n_slots}): {:.1} MB VRAM for {n_slots} slots' recurrent state ({} linear, {} attn)",
@@ -633,6 +676,20 @@ impl Qwen4 {
     /// Returns `[N * vocab]` logits (row `i` corresponds to `slots[i]`).
     /// Each slot advances its logical `pos` by 1 and updates its `before` tokens.
     pub fn multislot_step(&mut self, slots: &[usize], tokens: &[u32]) -> io::Result<Vec<f32>> {
+        let (logits, _) = self.multislot_step_inner(slots, tokens, false)?;
+        Ok(logits)
+    }
+
+    /// Greedy lockstep TG pass: runs 2-pass exact GPU argmax matching `sampling::most_likely`
+    /// (`f32::total_cmp`, last index wins on ties) and reads only `8 * N` bytes instead of
+    /// `4 * vocab * N` bytes (128 B instead of 15.9 MB at `N = 16`).
+    pub fn multislot_step_argmax(&mut self, slots: &[usize], tokens: &[u32]) -> io::Result<Vec<u32>> {
+        let (_, ids) = self.multislot_step_inner(slots, tokens, true)?;
+        Ok(ids)
+    }
+
+    fn multislot_step_inner(&mut self, slots: &[usize], tokens: &[u32], argmax_only: bool) -> io::Result<(Vec<f32>, Vec<u32>)> {
+        let argmax_check = argmax_only && std::env::var_os("KEYHOLE_MS_ARGMAX_CHECK").is_some_and(|v| v == "1");
         let count = tokens.len();
         assert_eq!(slots.len(), count, "slots and tokens must match");
         assert!(count >= 1 && count <= self.short.min(k::MAX_SLOTS), "multislot_step count {count} out of range");
@@ -693,20 +750,22 @@ impl Qwen4 {
         crate::gpu::wrote_host();
 
         self.gpu.queue.write_buffer(&self.params, 0, &k::run(0, count, 0, 0));
+        let key = (count, argmax_only);
         let (pre_enc, play_reel) = {
             let ms = self.multislot.as_mut().unwrap();
             self.gpu.queue.write_buffer(&ms.meta_buf, 0, &k::tok_meta_bytes(&meta_arr));
             self.gpu.queue.write_buffer(&ms.segs_buf, 0, &k::tok_meta_bytes(&segs_arr));
             self.gpu.queue.write_buffer(&ms.spans_buf, 0, &k::tok_meta_bytes(&spans_arr));
-            let ready_cmd = ms.reel.as_mut().filter(|(c, _, _)| *c == count).and_then(|(_, r, cmd)| Some(cmd.take().unwrap_or_else(|| super::reels::commands(&self.gpu, r))));
-            let pre_enc = if ready_cmd.is_some() { None } else { ms.ahead.take().and_then(|(c, e)| (c == count).then_some(e)) };
+            let reel_slot = if argmax_only { &mut ms.reel_argmax } else { &mut ms.reel };
+            let ready_cmd = reel_slot.as_mut().filter(|(c, _, _)| *c == count).and_then(|(_, r, cmd)| Some(cmd.take().unwrap_or_else(|| super::reels::commands(&self.gpu, r))));
+            let pre_enc = if ready_cmd.is_some() { None } else { ms.ahead.take().and_then(|(c, e)| (c == count && !argmax_only).then_some(e)) };
             (pre_enc, ready_cmd)
         };
 
         let used_reel = play_reel.is_some();
-        let make_reel = self.gpu.reels && !used_reel && {
+        let make_reel = self.gpu.reels && !used_reel && !argmax_check && {
             let ms = self.multislot.as_ref().unwrap();
-            ms.reel_seen.contains(&count)
+            ms.reel_seen.contains(&key)
         };
         if let Some(cmd) = play_reel {
             self.gpu.submit_reel(cmd);
@@ -730,6 +789,8 @@ impl Qwen4 {
                     logits_all: &self.logits_all,
                     logits_into: self.logits_ram.as_ref().map_or(&self.logits_staging, |(b, _, _)| b),
                     logits_ram_event: self.logits_ram.as_ref().map(|(_, _, e)| *e),
+                    argmax: argmax_only.then_some((&ms.argmax_s1, &ms.argmax_s2, ms.argmax_groups)),
+                    argmax_check,
                     bar: self.cpu_bar.is_some(),
                     hist: self.hist,
                     layers,
@@ -741,8 +802,8 @@ impl Qwen4 {
             };
             self.gpu.submit([enc.finish()]);
             let ms = self.multislot.as_mut().unwrap();
-            if !ms.reel_seen.contains(&count) {
-                ms.reel_seen.push(count);
+            if !ms.reel_seen.contains(&key) {
+                ms.reel_seen.push(key);
             }
         }
         let t_enc = t_all.elapsed().as_secs_f64() - t_rows;
@@ -770,6 +831,8 @@ impl Qwen4 {
                 logits_all: &self.logits_all,
                 logits_into: self.logits_ram.as_ref().map_or(&self.logits_staging, |(b, _, _)| b),
                 logits_ram_event: self.logits_ram.as_ref().map(|(_, _, e)| *e),
+                argmax: argmax_only.then_some((&ms.argmax_s1, &ms.argmax_s2, ms.argmax_groups)),
+                argmax_check,
                 bar: self.cpu_bar.is_some(),
                 hist: self.hist,
                 layers,
@@ -777,7 +840,8 @@ impl Qwen4 {
                 used,
                 vocab,
             };
-            let cur_reel = ms.reel.as_ref().filter(|(c, _, _)| *c == count).map(|(_, r, _)| r);
+            let reel_slot = if argmax_only { &ms.reel_argmax } else { &ms.reel };
+            let cur_reel = reel_slot.as_ref().filter(|(c, _, _)| *c == count).map(|(_, r, _)| r);
             let mut cpu = cpu_view!(self);
             std::thread::scope(|scope| {
                 let maker = scope.spawn(move || {
@@ -787,8 +851,10 @@ impl Qwen4 {
                         let built = ms_enc.acts(count).and_then(|acts| ms_enc.gpu.reel(acts));
                         let cmd = built.as_ref().map(|r| super::reels::commands(ms_enc.gpu, r));
                         (None, cmd, built)
-                    } else {
+                    } else if !argmax_only {
                         (Some(ms_enc.encode(count)), None, None)
+                    } else {
+                        (None, None, None)
                     }
                 });
                 let res = (0..layers).try_for_each(|l| cpu.layer(l, count, &mut since));
@@ -798,10 +864,11 @@ impl Qwen4 {
         };
         self.still = saved_still;
         let ms = self.multislot.as_mut().unwrap();
+        let reel_slot = if argmax_only { &mut ms.reel_argmax } else { &mut ms.reel };
         if let Some(br) = built_reel {
-            ms.reel = Some((count, br, next_reel_cmd));
+            *reel_slot = Some((count, br, next_reel_cmd));
         } else if let Some(nr) = next_reel_cmd {
-            if let Some((c, _, slot)) = ms.reel.as_mut() {
+            if let Some((c, _, slot)) = reel_slot.as_mut() {
                 if *c == count {
                     *slot = Some(nr);
                 }
@@ -813,21 +880,40 @@ impl Qwen4 {
         res?;
         let t_cpu = t_all.elapsed().as_secs_f64() - t_rows - t_enc;
 
-        // Read back `[count * vocab]` logits.
-        let mut out = vec![0.0f32; count * vocab];
+        // Read back either `8 * count` bytes (argmax) or `[count * vocab]` logits.
+        let mut out = if !argmax_only || argmax_check { vec![0.0f32; count * vocab] } else { vec![] };
+        let mut ids = if argmax_only { vec![0u32; count] } else { vec![] };
         match &self.logits_ram {
             Some((_, at, event)) => {
                 self.gpu.wait_for_gpu(*event);
-                unsafe {
-                    std::ptr::copy_nonoverlapping(*at, out.as_mut_ptr() as *mut u8, count * vocab * 4);
+                if !argmax_only || argmax_check {
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(*at, out.as_mut_ptr() as *mut u8, count * vocab * 4);
+                    }
                 }
             }
             None => {
-                self.gpu.read(&[&self.logits_staging], |_, raw| {
-                    for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
-                        *dst = f32::from_le_bytes(chunk.try_into().unwrap());
-                    }
-                });
+                if !argmax_only || argmax_check {
+                    self.gpu.read(&[&self.logits_staging], |_, raw| {
+                        for (dst, chunk) in out.iter_mut().zip(raw.chunks_exact(4)) {
+                            *dst = f32::from_le_bytes(chunk.try_into().unwrap());
+                        }
+                    });
+                } else {
+                    self.gpu.wait();
+                }
+            }
+        }
+        if argmax_only {
+            let ms = self.multislot.as_ref().unwrap();
+            for i in 0..count {
+                ids[i] = unsafe { std::ptr::read_volatile(ms.argmax_at.add(i * 2 + 1)) };
+            }
+            if argmax_check {
+                for i in 0..count {
+                    let cpu_id = most_likely(&out[i * vocab..(i + 1) * vocab]);
+                    assert_eq!(ids[i], cpu_id, "GPU argmax mismatch at slot {i}: gpu={} cpu={cpu_id}", ids[i]);
+                }
             }
         }
         let t_read = t_all.elapsed().as_secs_f64() - t_rows - t_enc - t_cpu;
@@ -847,7 +933,7 @@ impl Qwen4 {
             st.pos += 1;
             st.before = [Some(tokens[i]), st.before[0]];
         }
-        Ok(out)
+        Ok((out, ids))
     }
 
     /// Coalesced multi-agent prefill (Agent-Aligned Sub-Chunking): reads `prompts[a]` into slot `slots[a]`

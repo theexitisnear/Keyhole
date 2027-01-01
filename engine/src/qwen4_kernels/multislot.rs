@@ -408,3 +408,126 @@ pub fn attend_class_ms(base: String) -> String {
     let s = swap(&s, "    let p = pp.pos + at;", "    let p = tmeta[at].logical_pos;");
     [MS_META, MS_SEG, &s].concat()
 }
+
+/// Pass-1 tile width for `argmax_s1_ms`: 256 threads × 4 elements each = 1024 vocab rows/workgroup.
+pub const ARGMAX_TILE: usize = 1024;
+
+/// 2-pass exact GPU argmax matching `crate::sampling::most_likely` (`f32::total_cmp` order,
+/// last index wins on ties).
+/// Pass 1: dispatch `(ceil(VOCAB / ARGMAX_TILE), count, 1)`.
+/// Bindings: `[logits, partial]` where `partial` is `[count * GROUPS * 2]` u32 (`key, id`).
+pub fn argmax_s1_ms() -> String {
+    r#"
+override VOCAB: u32;
+override GROUPS: u32;
+
+@group(0) @binding(0) var<storage, read> logits: array<f32>;
+@group(0) @binding(1) var<storage, read_write> partial: array<vec2<u32>>;
+
+var<workgroup> sh_k: array<u32, 256>;
+var<workgroup> sh_i: array<u32, 256>;
+var<workgroup> sh_ok: array<u32, 256>;
+
+fn key_total_cmp(f: f32) -> u32 {
+    let u = bitcast<u32>(f);
+    return select(u | 0x80000000u, ~u, (u >> 31u) == 1u);
+}
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let slot = group.y;
+    let base = group.x * 1024u;
+    let row_off = slot * VOCAB;
+    var ok = false;
+    var bk = 0u;
+    var bi = 0u;
+    for (var s = 0u; s < 4u; s++) {
+        let r = base + s * 256u + lane;
+        if (r < VOCAB) {
+            let k = key_total_cmp(logits[row_off + r]);
+            if (!ok || k > bk || (k == bk && r > bi)) {
+                ok = true;
+                bk = k;
+                bi = r;
+            }
+        }
+    }
+    sh_ok[lane] = select(0u, 1u, ok);
+    sh_k[lane] = bk;
+    sh_i[lane] = bi;
+    for (var half = 128u; half > 0u; half >>= 1u) {
+        workgroupBarrier();
+        if (lane < half) {
+            let rok = sh_ok[lane + half] != 0u;
+            let lok = sh_ok[lane] != 0u;
+            let rk = sh_k[lane + half];
+            let ri = sh_i[lane + half];
+            let lk = sh_k[lane];
+            let li = sh_i[lane];
+            if (rok && (!lok || rk > lk || (rk == lk && ri > li))) {
+                sh_ok[lane] = 1u;
+                sh_k[lane] = rk;
+                sh_i[lane] = ri;
+            }
+        }
+    }
+    if (lane == 0u) {
+        partial[slot * GROUPS + group.x] = vec2<u32>(sh_k[0], sh_i[0]);
+    }
+}
+"#.to_string()
+}
+
+/// Pass 2: dispatch `(count, 1, 1)`.
+/// Bindings: `[partial, out]` where `out` is `[MAX_SLOTS * 2]` u32 (`raw_f32_bits_or_key, best_id`).
+pub fn argmax_s2_ms() -> String {
+    r#"
+override GROUPS: u32;
+
+@group(0) @binding(0) var<storage, read> partial: array<vec2<u32>>;
+@group(0) @binding(1) var<storage, read_write> out: array<vec2<u32>>;
+
+var<workgroup> sh_k: array<u32, 256>;
+var<workgroup> sh_i: array<u32, 256>;
+var<workgroup> sh_ok: array<u32, 256>;
+
+@compute @workgroup_size(256)
+fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let slot = group.x;
+    let off = slot * GROUPS;
+    var ok = false;
+    var bk = 0u;
+    var bi = 0u;
+    for (var i = lane; i < GROUPS; i += 256u) {
+        let p = partial[off + i];
+        if (!ok || p.x > bk || (p.x == bk && p.y > bi)) {
+            ok = true;
+            bk = p.x;
+            bi = p.y;
+        }
+    }
+    sh_ok[lane] = select(0u, 1u, ok);
+    sh_k[lane] = bk;
+    sh_i[lane] = bi;
+    for (var half = 128u; half > 0u; half >>= 1u) {
+        workgroupBarrier();
+        if (lane < half) {
+            let rok = sh_ok[lane + half] != 0u;
+            let lok = sh_ok[lane] != 0u;
+            let rk = sh_k[lane + half];
+            let ri = sh_i[lane + half];
+            let lk = sh_k[lane];
+            let li = sh_i[lane];
+            if (rok && (!lok || rk > lk || (rk == lk && ri > li))) {
+                sh_ok[lane] = 1u;
+                sh_k[lane] = rk;
+                sh_i[lane] = ri;
+            }
+        }
+    }
+    if (lane == 0u) {
+        out[slot] = vec2<u32>(sh_k[0], sh_i[0]);
+    }
+}
+"#.to_string()
+}

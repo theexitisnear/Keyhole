@@ -1486,18 +1486,27 @@ pub fn command(args: &[String]) -> io::Result<()> {
                 }
             }
             let mut toks: Vec<u32> = (0..n_agents).map(|i| prompt[(prefix.len() + i) % prompt.len()]).collect();
+            let use_argmax = std::env::var_os("KEYHOLE_MS_ARGMAX").is_none_or(|v| v != "0");
             // Warmup 4 lockstep passes
             for _ in 0..4 {
-                let logits = m.multislot_step(&slot_ids, &toks)?;
-                for i in 0..n_agents {
-                    toks[i] = most_likely(&logits[i * m.vocab..(i + 1) * m.vocab]);
+                if use_argmax {
+                    toks = m.multislot_step_argmax(&slot_ids, &toks)?;
+                } else {
+                    let logits = m.multislot_step(&slot_ids, &toks)?;
+                    for i in 0..n_agents {
+                        toks[i] = most_likely(&logits[i * m.vocab..(i + 1) * m.vocab]);
+                    }
                 }
             }
             let t0 = Instant::now();
             for _ in 0..gen_tokens {
-                let logits = m.multislot_step(&slot_ids, &toks)?;
-                for i in 0..n_agents {
-                    toks[i] = most_likely(&logits[i * m.vocab..(i + 1) * m.vocab]);
+                if use_argmax {
+                    toks = m.multislot_step_argmax(&slot_ids, &toks)?;
+                } else {
+                    let logits = m.multislot_step(&slot_ids, &toks)?;
+                    for i in 0..n_agents {
+                        toks[i] = most_likely(&logits[i * m.vocab..(i + 1) * m.vocab]);
+                    }
                 }
             }
             let dt = t0.elapsed().as_secs_f64();

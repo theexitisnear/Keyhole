@@ -323,12 +323,12 @@ impl Qwen4 {
                     })
                     .collect();
                 let t0 = Instant::now();
-                let logits = self.multislot_step(&slots, &toks)?;
+                let bests = self.multislot_step_argmax(&slots, &toks)?;
                 stats.tg_s += t0.elapsed().as_secs_f64();
                 stats.tg_tokens += slots.len();
                 stats.tg_passes += 1;
                 for (k, &idx) in tg_indices.iter().enumerate() {
-                    let best = most_likely(&logits[k * self.vocab..(k + 1) * self.vocab]);
+                    let best = bests[k];
                     let a = &mut agents[idx];
                     if let AgentPhase::Decoding { next_tok, generated, max_gen } = &mut a.phase {
                         *next_tok = best;

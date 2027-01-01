@@ -2982,6 +2982,8 @@ impl Qwen4 {
                     delta_groups: sets[0].step.number("delta").unwrap_or(4),
                     attend_scores_src: scores_source[0].0.clone(),
                     attend_class_src: class_source[0].0.clone(),
+                    logits_all: logits_all.clone(),
+                    vocab,
                 };
                 Some(super::multislot::build(&gpu, &mut pipes, &mut kinds, &mut labels, &layer, &bound.borrow(), &spec, n_slots)?)
             }
