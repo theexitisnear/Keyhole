@@ -319,7 +319,10 @@ impl Qwen4 {
             }
         });
         // With KEYHOLE_KVRAM a run longer than a part goes in one piece: its parts' `Pos` are its own (kvram.rs `rest`).
-        let split = split.filter(|_| checked && self.halving() && !self.record && self.scores.is_none() && self.warm_up.is_none() && self.lend.is_none() && self.kvram.as_ref().is_none_or(|kv| count <= kv.part));
+        let no_split = std::env::var_os("KEYHOLE_NO_SPLIT").is_some_and(|v| v != "0")
+            || std::env::var_os("KEYHOLE_POS_MISS_STATS").is_some_and(|v| v != "0")
+            || std::env::var("KEYHOLE_TRUNC_BUDGET").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0) > 0;
+        let split = split.filter(|_| checked && !no_split && self.halving() && !self.record && self.scores.is_none() && self.warm_up.is_none() && self.lend.is_none() && self.kvram.as_ref().is_none_or(|kv| count <= kv.part));
         if let Some(s) = &mut self.split {
             s.last = split;
         }
@@ -335,6 +338,8 @@ impl Qwen4 {
         self.make_room(self.pos + count)?;
         self.passes_begun(); // run --passes: VRAM's experts as this run's layers find them
         (self.routed.clear(), self.inputs.clear(), self.mixed.clear());
+        self.trunc_to = if checked && split.is_none() { count } else { usize::MAX };
+        self.pass_pos_miss = [0; 8];
         self.routed.resize(count * layers * used, NONE);
         if self.record {
             self.inputs.resize(count * layers * d, 0.0);

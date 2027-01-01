@@ -920,6 +920,16 @@ impl Qwen4 {
 impl Drop for Qwen4 {
     /// The RAM the GPU took (`Direct`) is given back before any field goes, the store's RAM with it.
     fn drop(&mut self) {
+        if std::env::var_os("KEYHOLE_POS_MISS_STATS").is_some_and(|v| v != "0") || self.trunc_passes > 0 {
+            let kept: u64 = self.pos_miss_kept.iter().sum();
+            let wasted: u64 = self.pos_miss_wasted.iter().sum();
+            let tot = kept + wasted;
+            let pct = if tot > 0 { 100.0 * wasted as f64 / tot as f64 } else { 0.0 };
+            eprintln!(
+                "POS_MISS stats: kept_by_pos={:?} wasted_by_pos={:?} total_kept={} total_wasted={} ({:.1}% wasted) trunc_passes={} trunc_saved_pos={} trunc_skipped_reads={}",
+                self.pos_miss_kept, self.pos_miss_wasted, kept, wasted, pct, self.trunc_passes, self.trunc_saved_pos, self.trunc_skipped_reads
+            );
+        }
         if let Some(direct) = self.direct.as_mut() {
             direct.free(&self.gpu);
         }

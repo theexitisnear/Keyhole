@@ -1551,6 +1551,14 @@ pub struct Qwen4 {
     pub mixed: Vec<f32>,
     /// The picks of the last `step` or `batch`: [position][layer][used], best first.
     pub routed: Vec<u32>,
+    /// Intra-pass I/O-budget truncation state (KEYHOLE_TRUNC_BUDGET): valid checked positions (0..trunc_to).
+    trunc_to: usize,
+    pass_pos_miss: [u64; 8],
+    pos_miss_kept: [u64; 8],
+    pos_miss_wasted: [u64; 8],
+    trunc_passes: u64,
+    trunc_saved_pos: u64,
+    trunc_skipped_reads: u64,
     /// With KEYHOLE_TRACE=FILE, a line of hashes per layer of every step and batch, to find where
     /// two runs first differ (`traced`).
     trace: Option<io::BufWriter<File>>,

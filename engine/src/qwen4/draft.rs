@@ -840,13 +840,30 @@ impl Qwen4 {
             (1, picking, back)
         } else {
             self.step_inner(&run, true, true)?;
+            let limit = self.trunc_to.min(run.len()).max(1);
+            let truncated = limit < run.len();
+            if truncated {
+                self.trunc_passes += 1;
+                self.trunc_saved_pos += (run.len() - limit) as u64;
+            }
             let (mut kept, picking) = (1, Instant::now());
             while let (next, true) = pick(self, &run[1..kept]) {
                 picked.push(next);
-                if kept == run.len() || run[kept] != next {
+                if kept == limit || run[kept] != next {
                     break;
                 }
                 kept += 1;
+            }
+            for t in 0..run.len().min(8) {
+                if t < kept {
+                    self.pos_miss_kept[t] += self.pass_pos_miss[t];
+                } else {
+                    self.pos_miss_wasted[t] += self.pass_pos_miss[t];
+                }
+            }
+            if truncated && self.guess.is_some_and(|(at, _, _)| at > first + kept) {
+                self.guess = None;
+                self.chain_halt();
             }
             let (picking, back) = (picking.elapsed().as_secs_f64(), Instant::now());
             self.passes_kept(kept);

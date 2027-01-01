@@ -127,6 +127,9 @@ pub(super) struct CpuPart<'a> {
     pub(super) times: &'a mut Option<Times>,
     pub(super) stats: &'a mut Stats,
     pub(super) routed: &'a mut Vec<u32>,
+    pub(super) trunc_to: &'a mut usize,
+    pub(super) pass_pos_miss: &'a mut [u64; 8],
+    pub(super) trunc_skipped_reads: &'a mut u64,
     pub(super) inputs: &'a mut Vec<f32>,
     pub(super) read_rule: &'a mut Option<ReadRule>,
     pub(super) wants: &'a mut Vec<u32>,
@@ -170,6 +173,9 @@ macro_rules! cpu_view {
             times: &mut $m.times,
             stats: &mut $m.stats,
             routed: &mut $m.routed,
+            trunc_to: &mut $m.trunc_to,
+            pass_pos_miss: &mut $m.pass_pos_miss,
+            trunc_skipped_reads: &mut $m.trunc_skipped_reads,
             inputs: &mut $m.inputs,
             read_rule: &mut $m.read_rule,
             wants: &mut $m.wants,
@@ -264,6 +270,17 @@ impl CpuPart<'_> {
         // expert's positions, its weight.
         let (mut jobs, mut pairs): (Vec<(u32, Vec<usize>)>, Vec<(usize, usize, usize, f32)>) = (vec![], vec![]);
         let mut in_vram = 0;
+        let trunc_budget: usize = {
+            static B: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            *B.get_or_init(|| std::env::var("KEYHOLE_TRUNC_BUDGET").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+        };
+        let pos_miss_stats: bool = {
+            static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *S.get_or_init(|| std::env::var_os("KEYHOLE_POS_MISS_STATS").is_some_and(|v| v != "0"))
+        };
+        let is_checked_run = *self.trunc_to != usize::MAX && count >= 2;
+        let mut seen_miss: Vec<u32> = if is_checked_run && (trunc_budget > 0 || pos_miss_stats) { Vec::with_capacity(count * used) } else { vec![] };
+        let mut eff_count = if is_checked_run { (*self.trunc_to).min(count).max(1) } else { count };
         for t in 0..count {
             let row = &words[count * d + t * 3 * used..][..3 * used]; // the picks, their weights, the experts the router wanted
             let picks = &row[..used];
@@ -272,6 +289,28 @@ impl CpuPart<'_> {
                 self.inputs[(t * layers + l) * d..][..d].copy_from_slice(&x[t * d..][..d]);
             }
             let present = picks.iter().filter(|&&e| e != NONE).count(); // never waiting, a pick may be left out
+            // Check causal prefix SSD-miss budget before emitting reads for position t >= 1.
+            if is_checked_run && trunc_budget > 0 && t >= 1 && t < eff_count && seen_miss.len() >= trunc_budget {
+                eff_count = t;
+                *self.trunc_to = (*self.trunc_to).min(t);
+            }
+            if is_checked_run && (trunc_budget > 0 || pos_miss_stats) {
+                for j in 0..present {
+                    let id = (l * experts + picks[j] as usize) as u32;
+                    if self.slot[id as usize] == NONE && !self.store.holds(id) && !seen_miss.contains(&id) {
+                        seen_miss.push(id);
+                        if t < 8 {
+                            self.pass_pos_miss[t] += 1;
+                        }
+                        if t >= eff_count {
+                            *self.trunc_skipped_reads += 1;
+                        }
+                    }
+                }
+            }
+            if t >= eff_count {
+                continue;
+            }
             for j in 0..present {
                 let id = (l * experts + picks[j] as usize) as u32;
                 if self.slot[id as usize] != NONE {
