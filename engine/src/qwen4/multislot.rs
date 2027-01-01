@@ -775,6 +775,68 @@ impl Qwen4 {
         Ok(())
     }
 
+    /// Live GPU-to-GPU fork of an active slot `parent_slot` into `child_slot` (ephemeral side-question
+    /// while parent keeps running): copies `carried` (`dn_states`, `conv_states`, `raws`, `hist`)
+    /// entirely inside VRAM (`< 0.5 ms` at 540 GB/s) plus the `r = parent.pos & 3` residual KV
+    /// tokens into `[child_base_pos .. child_base_pos + r)`, without modifying `parent_slot`.
+    pub fn multislot_fork_slot_live(&mut self, parent_slot: usize, child_slot: usize, child_base_pos: usize, child_cap: usize) -> io::Result<()> {
+        assert_eq!(child_base_pos % 4, 0, "child_base_pos ({child_base_pos}) must be a multiple of 4");
+        assert_ne!(parent_slot, child_slot, "cannot live-fork a slot onto itself");
+        assert!(child_base_pos + child_cap <= self.ctx, "child [{child_base_pos}..{}) exceeds ctx {}", child_base_pos + child_cap, self.ctx);
+        let pst = {
+            let ms = self.multislot.as_ref().ok_or_else(|| io::Error::other("KEYHOLE_AGENTS not set"))?;
+            assert!(parent_slot < ms.n_slots && child_slot < ms.n_slots);
+            ms.slots[parent_slot]
+        };
+        let fork_pos = pst.pos;
+        let fork_blk = fork_pos / 4;
+        let r = fork_pos & 3;
+        self.make_room(child_base_pos + child_cap)?;
+
+        let ms = self.multislot.as_ref().unwrap();
+        let n = ms.n_slots as u64;
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        let copy_slice = |enc: &mut wgpu::CommandEncoder, buf: &Buffer, one: u64, src_i: usize, dst_i: usize| {
+            let tmp = self.gpu.storage(one);
+            enc.copy_buffer_to_buffer(buf, src_i as u64 * one, &tmp, 0, one);
+            enc.copy_buffer_to_buffer(&tmp, 0, buf, dst_i as u64 * one, one);
+        };
+        copy_slice(&mut enc, &ms.hist, ms.hist.size() / n, parent_slot, child_slot);
+        for buf in &ms.conv_states {
+            copy_slice(&mut enc, buf, buf.size() / n, parent_slot, child_slot);
+        }
+        for buf in &ms.dn_states {
+            copy_slice(&mut enc, buf, buf.size() / n, parent_slot, child_slot);
+        }
+        for buf in &ms.raws {
+            copy_slice(&mut enc, buf, buf.size() / n, parent_slot, child_slot);
+        }
+        if r > 0 {
+            let src = pst.phys_pos(fork_blk * 4) as u64 * self.key_bytes as u64;
+            let dst = child_base_pos as u64 * self.key_bytes as u64;
+            let bytes = r as u64 * self.key_bytes as u64;
+            let tmp = self.gpu.storage(bytes);
+            for buf in &self.filed {
+                enc.copy_buffer_to_buffer(buf, src, &tmp, 0, bytes);
+                enc.copy_buffer_to_buffer(&tmp, 0, buf, dst, bytes);
+            }
+        }
+        self.gpu.submit([enc.finish()]);
+        self.gpu.wait();
+
+        let ms = self.multislot.as_mut().unwrap();
+        ms.slots[child_slot] = SlotState {
+            prefix_len: fork_pos,
+            prefix_blk: fork_blk,
+            base_blk: child_base_pos / 4,
+            pos: fork_pos,
+            cap: child_cap,
+            before: pst.before,
+            prev_acc: 0,
+        };
+        Ok(())
+    }
+
     /// Clears slot `slot` for an independent sequence starting at position 0 in `[base_pos .. base_pos + cap)`.
     pub fn multislot_reset_slot(&mut self, slot: usize, base_pos: usize, cap: usize) -> io::Result<()> {
         assert_eq!(base_pos % 4, 0, "slot base_pos ({base_pos}) must be a multiple of 4");

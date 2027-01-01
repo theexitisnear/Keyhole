@@ -119,6 +119,117 @@ impl KvArena {
     }
 }
 
+/// 4-segment CoW KV mapping aligned on `BLK = 4` (32 bytes/slot, 0 overhead for `N = 1`):
+/// - Segment 0 (`[0 .. start_end_blk)`): shared `Stay::Start` (system prompt + tools).
+/// - Segment 1 (`[start_end_blk .. branch_end_blk)`): shared `Stay::Branch` (repo files / branch).
+/// - Segment 2 (`[branch_end_blk .. parent_end_blk)`): shared `ParentLive` (read-only live fork of parent).
+/// - Segment 3 (`[parent_end_blk ..)`): private elastic 4k `KvArena` lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotSeg4 {
+    pub seg_end_blk: [u32; 4],
+    pub seg_base_blk: [u32; 4],
+}
+
+impl SlotSeg4 {
+    /// Builds a 4-segment child mapping for a live ephemeral fork of `parent` at block `fork_blk`
+    /// (`fork_pos & !3`), attaching the child's private arena at `child_priv_base_blk`.
+    pub fn fork_live(parent: &SlotSeg3, fork_blk: u32, child_priv_base_blk: u32) -> Self {
+        Self {
+            seg_end_blk: [parent.start_end_blk, parent.branch_end_blk, fork_blk, u32::MAX],
+            seg_base_blk: [0, parent.branch_base_blk, parent.priv_base_blk, child_priv_base_blk],
+        }
+    }
+
+    pub fn phys_blk(&self, logical_blk: u32) -> u32 {
+        if logical_blk < self.seg_end_blk[0] {
+            self.seg_base_blk[0] + logical_blk
+        } else if logical_blk < self.seg_end_blk[1] {
+            self.seg_base_blk[1] + (logical_blk - self.seg_end_blk[0])
+        } else if logical_blk < self.seg_end_blk[2] {
+            self.seg_base_blk[2] + (logical_blk - self.seg_end_blk[1])
+        } else {
+            self.seg_base_blk[3] + (logical_blk - self.seg_end_blk[2])
+        }
+    }
+}
+
+/// Priority tier governing QoS `d_MTP` budget and auto-park policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlotPriority {
+    High,   // Main agent: max_ctx 64k, prioritized MTP, never auto-parked unless critical VRAM
+    Normal, // Sub-agent: max_ctx 16k, balanced MTP, auto-parked on ToolWait > 50 ms
+    Low,    // Ephemeral side-question: max_ctx 4k-8k, d_MTP=0 (or piggyback 1), never parked
+}
+
+/// Returns `(d_mtp, allow_auto_park)` for `priority` given `n_active` concurrent slots.
+pub fn qos_budget(priority: SlotPriority, n_active: usize, ssd_bound: bool) -> (usize, bool) {
+    if ssd_bound {
+        let d = if n_active >= 3 { 0 } else { 3 / n_active.max(1) };
+        return (if priority == SlotPriority::Low { 0 } else { d }, priority == SlotPriority::Normal);
+    }
+    match (priority, n_active) {
+        (SlotPriority::High, 0 | 1) => (7, false),
+        (SlotPriority::High, 2) => (3, false),
+        (SlotPriority::High, 3..=4) => (1, false),
+        (SlotPriority::High, _) => (0, false),
+        (SlotPriority::Normal, 0 | 1) => (3, true),
+        (SlotPriority::Normal, 2..=4) => (1, true),
+        (SlotPriority::Normal, _) => (0, true),
+        (SlotPriority::Low, _) => (0, false),
+    }
+}
+
+/// Refcounted wrapper over `KvArena` so a live ephemeral side-question (`Seg 2 = ParentLive`)
+/// safely keeps its parent's 4k slabs alive even if the parent is cancelled first.
+#[derive(Debug)]
+pub struct RefcountedKvArena {
+    inner: KvArena,
+    refs: std::collections::HashMap<usize, (KvLease, u16)>,
+}
+
+impl RefcountedKvArena {
+    pub fn new(prefix_end: usize, ctx: usize, slab: usize) -> Self {
+        Self { inner: KvArena::new(prefix_end, ctx, slab), refs: std::collections::HashMap::new() }
+    }
+
+    pub fn alloc(&mut self, need: usize) -> Option<KvLease> {
+        let lease = self.inner.alloc(need)?;
+        self.refs.insert(lease.base_pos, (lease, 1));
+        Some(lease)
+    }
+
+    pub fn retain(&mut self, base_pos: usize) -> bool {
+        if let Some((_, c)) = self.refs.get_mut(&base_pos) {
+            *c = c.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Decrements refcount; returns `true` when the underlying 4k slabs were actually freed.
+    pub fn release(&mut self, base_pos: usize) -> bool {
+        let drop_lease = match self.refs.get_mut(&base_pos) {
+            Some((lease, c)) => {
+                *c = c.saturating_sub(1);
+                (*c == 0).then_some(*lease)
+            }
+            None => None,
+        };
+        if let Some(lease) = drop_lease {
+            self.refs.remove(&base_pos);
+            self.inner.release(lease);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn used_tokens(&self) -> usize {
+        self.inner.used_tokens()
+    }
+}
+
 /// 3-segment Radix KV mapping aligned on `BLK = 4` (24 bytes/slot, 0 overhead for `N = 1`):
 /// - Segment 0 (`[0 .. start_end_blk)`): shared `Stay::Start` (system prompt + tools).
 /// - Segment 1 (`[start_end_blk .. branch_end_blk)`): shared `Stay::Branch` (repo files / parent).
@@ -529,5 +640,33 @@ mod tests {
         assert!(should_auto_park(&AgentPhase::ToolWait { since: old }, AUTO_PARK_AFTER, false));
         assert!(!should_auto_park(&AgentPhase::ToolWait { since: Instant::now() }, AUTO_PARK_AFTER, false));
         assert!(should_auto_park(&AgentPhase::ToolWait { since: Instant::now() }, AUTO_PARK_AFTER, true));
+    }
+
+    #[test]
+    fn slot_seg4_live_fork_and_refcounted_arena() {
+        let parent = SlotSeg3 { start_end_blk: 64, branch_end_blk: 128, branch_base_blk: 200, priv_base_blk: 400 };
+        let child = SlotSeg4::fork_live(&parent, 256, 900);
+        assert_eq!(child.phys_blk(10), 10);   // Start
+        assert_eq!(child.phys_blk(64), 200);  // Branch
+        assert_eq!(child.phys_blk(128), 400); // ParentLive
+        assert_eq!(child.phys_blk(255), 527); // ParentLive end
+        assert_eq!(child.phys_blk(256), 900); // Private child slab
+
+        let mut arena = RefcountedKvArena::new(0, 16384, 4096);
+        let p_lease = arena.alloc(4096).unwrap();
+        let c_lease = arena.alloc(4096).unwrap();
+        assert!(arena.retain(p_lease.base_pos));
+        // Cancelling parent while child still references Seg 2 keeps slabs pinned!
+        assert!(!arena.release(p_lease.base_pos));
+        assert_eq!(arena.used_tokens(), 8192);
+        // Closing child drops its private slab and the shared parent slab.
+        assert!(arena.release(c_lease.base_pos));
+        assert!(arena.release(p_lease.base_pos));
+        assert_eq!(arena.used_tokens(), 0);
+
+        assert_eq!(qos_budget(SlotPriority::High, 2, false), (3, false));
+        assert_eq!(qos_budget(SlotPriority::Low, 2, false), (0, false));
+        assert_eq!(qos_budget(SlotPriority::Normal, 4, false), (1, true));
+        assert_eq!(qos_budget(SlotPriority::Normal, 4, true), (0, true));
     }
 }
