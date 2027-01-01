@@ -2827,8 +2827,10 @@ impl Qwen4 {
         let late = self.store.late;
         let mut ssd = Instant::now();
         self.store.get(&ids[..held])?;
-        self.store.prefetch(&ids[held..])?;
-        self.store.prefetch(ahead)?;
+        if !self.store.pp_stage_active() {
+            self.store.prefetch(&ids[held..])?;
+            self.store.prefetch(ahead)?;
+        }
         let mut waited = ssd.elapsed();
         moment(l, who, "the CPU's experts asked for");
         let groups: Vec<std::ops::Range<usize>> = std::iter::once(0..held).chain((held..ids.len()).step_by(CHUNK).map(|s| s..(s + CHUNK).min(ids.len()))).collect();

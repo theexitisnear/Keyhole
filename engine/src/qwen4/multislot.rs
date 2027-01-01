@@ -1042,53 +1042,98 @@ impl Qwen4 {
 
         let mut part = super::batch::Part::for_multislot(count, used, embeddings, ngram);
         let by = self.chosen_by(count);
-
-        for l in 0..layers {
-            if l == 0 {
-                self.gpu.queue.write_buffer(&self.cpu_in, 0, part.embedding_bytes());
+        // Optional staging ring + balanced per-layer quota Q_l (KEYHOLE_PP_STAGE=1) for SSD-bound
+        // multi-agent prefill: keeps the top-Q_l tail-window experts of each layer resident in RAM
+        // while cold experts stream through a small ephemeral ring.
+        let ssd_bound = self.layers * self.experts > self.in_vram + self.store.slots;
+        let pp_stage_on = ssd_bound && count >= 256 && std::env::var_os("KEYHOLE_PP_STAGE").is_some_and(|v| v == "1");
+        let ring_len = (self.grouped.slots.max(48) * 2).min(self.store.slots / 8);
+        let quota_per_layer = self.store.slots.saturating_sub(ring_len) / self.layers.max(1);
+        let staging = pp_stage_on && self.store.pp_stage_open(ring_len, quota_per_layer);
+        // Build (offset, len) spans per agent for balanced Worth_tail(400) scoring.
+        let mut agent_spans = Vec::with_capacity(k_slots);
+        {
+            let mut off = 0usize;
+            for p in prompts {
+                agent_spans.push((off, p.len()));
+                off += p.len();
             }
-            if l == self.hist.0 && !part.ngram_bytes().is_empty() {
-                self.gpu.queue.write_buffer(&self.ple_in, 0, part.ngram_bytes());
-            }
-            let mut enc = self.gpu.device.create_command_encoder(&Default::default());
-            let dispatch_pp = |pass: &mut wgpu::ComputePass, pipes: &[ComputePipeline], jobs: &[(Job, MsDispatch)]| {
-                for (j, mode) in jobs {
-                    let n = match mode {
-                        MsDispatch::Batch => by,
-                        MsDispatch::Token => count,
-                        MsDispatch::Slot => k_slots,
-                    };
-                    let (kernel, bind, [x, y, z]) = chosen(j, n);
-                    if x == 0 || y == 0 || z == 0 {
-                        continue;
-                    }
-                    pass.set_pipeline(&pipes[kernel]);
-                    pass.set_bind_group(0, bind, &[]);
-                    pass.dispatch_workgroups(x, y, z);
-                }
-            };
-            {
-                let ms = self.multislot.as_ref().unwrap();
-                let ml = &ms.layers[l];
-                let mut pass = enc.begin_compute_pass(&Default::default());
-                dispatch_pp(&mut pass, &self.pipes, &ml.pp_mixer);
-                dispatch_pp(&mut pass, &self.pipes, &ml.pp_rest);
-            }
-            enc.copy_buffer_to_buffer(&self.picked, 0, &self.rows.picked_staging, 0, (count * 3 * used * 4) as u64);
-            match self.long_x.as_ref().filter(|_| count >= self.long) {
-                Some(lx) => {
-                    enc.copy_buffer_to_buffer(&self.hm, 0, &lx.host[0].0, 0, (count * d * 4) as u64);
-                    self.gpu.copies_seen(&mut enc);
-                }
-                None => enc.copy_buffer_to_buffer(&self.hm, 0, &self.rows.x_staging, 0, (count * d * 4) as u64),
-            }
-            self.gpu.submit([enc.finish()]);
-
-            let (ahead, uses) = self.layer_picks(&mut part, l)?;
-            let settling = self.layer_experts(&mut part, l, ahead, &uses, super::batch::Settle::Alone, None)?;
-            self.layer_settle(&mut part, settling)?;
         }
-        self.gpu.wait();
+        let tail_per_agent = (1024 / k_slots.max(1)).max(1);
+
+        let loop_res = (|| -> io::Result<()> {
+            for l in 0..layers {
+                if l == 0 {
+                    self.gpu.queue.write_buffer(&self.cpu_in, 0, part.embedding_bytes());
+                }
+                if l == self.hist.0 && !part.ngram_bytes().is_empty() {
+                    self.gpu.queue.write_buffer(&self.ple_in, 0, part.ngram_bytes());
+                }
+                let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+                let dispatch_pp = |pass: &mut wgpu::ComputePass, pipes: &[ComputePipeline], jobs: &[(Job, MsDispatch)]| {
+                    for (j, mode) in jobs {
+                        let n = match mode {
+                            MsDispatch::Batch => by,
+                            MsDispatch::Token => count,
+                            MsDispatch::Slot => k_slots,
+                        };
+                        let (kernel, bind, [x, y, z]) = chosen(j, n);
+                        if x == 0 || y == 0 || z == 0 {
+                            continue;
+                        }
+                        pass.set_pipeline(&pipes[kernel]);
+                        pass.set_bind_group(0, bind, &[]);
+                        pass.dispatch_workgroups(x, y, z);
+                    }
+                };
+                {
+                    let ms = self.multislot.as_ref().unwrap();
+                    let ml = &ms.layers[l];
+                    let mut pass = enc.begin_compute_pass(&Default::default());
+                    dispatch_pp(&mut pass, &self.pipes, &ml.pp_mixer);
+                    dispatch_pp(&mut pass, &self.pipes, &ml.pp_rest);
+                }
+                enc.copy_buffer_to_buffer(&self.picked, 0, &self.rows.picked_staging, 0, (count * 3 * used * 4) as u64);
+                match self.long_x.as_ref().filter(|_| count >= self.long) {
+                    Some(lx) => {
+                        enc.copy_buffer_to_buffer(&self.hm, 0, &lx.host[0].0, 0, (count * d * 4) as u64);
+                        self.gpu.copies_seen(&mut enc);
+                    }
+                    None => enc.copy_buffer_to_buffer(&self.hm, 0, &self.rows.x_staging, 0, (count * d * 4) as u64),
+                }
+                self.gpu.submit([enc.finish()]);
+
+                let (ahead, uses) = self.layer_picks(&mut part, l)?;
+                if staging {
+                    let mut scores = vec![0.0f32; self.experts];
+                    for &(off, len) in &agent_spans {
+                        let take = len.min(tail_per_agent);
+                        let start = off + (len - take);
+                        for t in start..off + len {
+                            let age = (off + len - 1 - t) as f32;
+                            let w = (-age / 400.0).exp2();
+                            for &e in &part.picks[t * 3 * used..][..used] {
+                                scores[e as usize] += w;
+                            }
+                        }
+                    }
+                    let mut ranked: Vec<usize> = (0..self.experts)
+                        .filter(|&e| self.slot[l * self.experts + e] == NONE && uses[e] > 0)
+                        .collect();
+                    ranked.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| uses[b].cmp(&uses[a])).then_with(|| a.cmp(&b)));
+                    let keep_ids: Vec<u32> = ranked.into_iter().take(quota_per_layer).map(|e| (l * self.experts + e) as u32).collect();
+                    self.store.pp_stage_layer(l, &keep_ids);
+                }
+                let settling = self.layer_experts(&mut part, l, ahead, &uses, super::batch::Settle::Alone, None)?;
+                self.layer_settle(&mut part, settling)?;
+            }
+            self.gpu.wait();
+            Ok(())
+        })();
+        if staging {
+            self.store.pp_stage_close();
+        }
+        loop_res?;
 
         // Advance each slot's logical position and n-gram history tokens.
         let ms = self.multislot.as_mut().unwrap();

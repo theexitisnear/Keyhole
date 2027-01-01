@@ -133,6 +133,24 @@ const NONE: u32 = u32::MAX;
 /// expert without a gate has the parts 1 and 2.
 pub const PARTS: [&str; 3] = ["gate", "up", "down"];
 
+/// Ephemeral staging ring + per-layer retention quota used during SSD-bound `multislot_prefill`.
+struct PpStage {
+    ring: Vec<usize>,
+    in_ring: Vec<bool>,
+    cursor: usize,
+    keep: Vec<bool>,
+    layer: usize,
+    layer_keep: Vec<u32>,
+    quota: usize,
+    kept_this_layer: usize,
+}
+
+/// Whether `KEYHOLE_SSD_LBA=1` sorts each SSD read batch by `(file, offset)`.
+pub(super) fn lba_sort() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KEYHOLE_SSD_LBA").is_some_and(|v| v == "1"))
+}
+
 /// What the experts of a model are and where its files have them, for `Store::open_as`.
 pub struct Experts {
     /// Experts of a layer, and how many of them a token uses.
@@ -511,6 +529,10 @@ pub struct Store {
     gpu_waited: (usize, f64), // writes into a slot the GPU might still read that waited for it, and their seconds
     /// Experts put in RAM from such memory, not read from the file.
     pub from_vram: usize,
+    /// Optional ephemeral staging ring active during multi-agent SSD-bound `multislot_prefill`
+    /// so cold experts cannot evict the top-`Q_l` warm experts of earlier layers.
+    pp_stage: Option<PpStage>,
+    /// Log/file state.
     t0: Instant,
     /// Kept only if KEYHOLE_SSD_LOG names a file (ssdprobe/ssdlog.py reads it): numbers only, in
     /// records of eight words after a first word of u64::MAX, the times in ns from `t0`. A
@@ -883,6 +905,7 @@ impl Store {
             gpu_read: None,
             gpu_waited: (0, 0.0),
             from_vram: 0,
+            pp_stage: None,
             t0,
             log: match std::env::var_os("KEYHOLE_SSD_LOG") {
                 None => None,

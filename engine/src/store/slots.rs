@@ -46,7 +46,93 @@ impl Back {
     }
 }
 
+/// Sorts a missing-expert read batch by `(file, offset)` when `KEYHOLE_SSD_LBA=1`.
+/// For `front == true`, sorts descending because `Line::enqueue` pushes onto the front in reverse.
+fn sort_reads_lba(batch: &mut [[Option<super::copy::Read>; 3]], front: bool) {
+    if !super::lba_sort() || batch.len() < 2 {
+        return;
+    }
+    let key = |r: &[Option<super::copy::Read>; 3]| {
+        r.iter().flatten().next().map_or((usize::MAX, u64::MAX), |x| (x.file, x.offset))
+    };
+    if front {
+        batch.sort_by_key(|r| std::cmp::Reverse(key(r)));
+    } else {
+        batch.sort_by_key(key);
+    }
+}
+
 impl Store {
+    /// Opens an ephemeral staging ring of `ring_len` RAM slots and reserves up to
+    /// `quota_per_layer` retained slots per layer against eviction until `pp_stage_close`.
+    /// Returns `false` if the store cannot host a ring safely (e.g. `rooms`/`budget` mode).
+    pub fn pp_stage_open(&mut self, ring_len: usize, quota_per_layer: usize) -> bool {
+        if !self.rooms.is_empty() || self.budget > 0 || ring_len == 0 || self.slots < ring_len + self.layers * 2 {
+            return false;
+        }
+        // Pick the `ring_len` coldest unpinned slots as the ephemeral staging ring.
+        let mut candidates: Vec<usize> = (0..self.slots).filter(|&s| !self.pinned[s]).collect();
+        if candidates.len() < ring_len + self.layers {
+            return false;
+        }
+        candidates.sort_by_key(|&s| (self.owner[s] != NONE, self.used[s], s));
+        let ring: Vec<usize> = candidates.into_iter().take(ring_len).collect();
+        let mut in_ring = vec![false; self.slots];
+        for &s in &ring {
+            in_ring[s] = true;
+        }
+        let max_q = (self.slots - ring_len) / self.layers.max(1);
+        self.pp_stage = Some(super::PpStage {
+            ring,
+            in_ring,
+            cursor: 0,
+            keep: vec![false; self.slots],
+            layer: usize::MAX,
+            layer_keep: vec![],
+            quota: quota_per_layer.min(max_q),
+            kept_this_layer: 0,
+        });
+        true
+    }
+
+    /// Sets the current layer's `keep_ids` (already ranked by balanced `Worth_tail`): any expert
+    /// already held in a normal slot is immediately protected (`keep[slot] = true`); missing ones
+    /// enter the normal pool when read during `through_scratch`. All other cold experts use the
+    /// ephemeral staging ring.
+    pub fn pp_stage_layer(&mut self, layer: usize, keep_ids: &[u32]) {
+        let Some(st) = self.pp_stage.as_mut() else { return };
+        st.layer = layer;
+        st.layer_keep.clear();
+        st.kept_this_layer = 0;
+        for &id in keep_ids {
+            if st.kept_this_layer >= st.quota {
+                break;
+            }
+            let slot = self.slot_of[id as usize];
+            if slot != NONE {
+                let s = slot as usize;
+                if !st.in_ring[s] {
+                    if !st.keep[s] {
+                        st.keep[s] = true;
+                    }
+                    st.kept_this_layer += 1;
+                }
+            } else {
+                st.layer_keep.push(id);
+            }
+        }
+    }
+
+    /// Closes the ephemeral staging ring and lifts all `pp_keep` protections.
+    pub fn pp_stage_close(&mut self) {
+        self.pp_stage = None;
+    }
+
+    /// Whether a multi-agent PP staging ring is currently active.
+    pub fn pp_stage_active(&self) -> bool {
+        self.pp_stage.is_some()
+    }
+
     /// Puts `id` in the slot unused the longest (of equals, the first; never a pinned one), or
     /// kept by worth in the least worthy's (tiers::Worth::least), and starts its reads;
     /// or with `from` (`prefetch_from`) its copy from there. Read ahead and kept by worth, it
@@ -57,13 +143,49 @@ impl Store {
 
     fn fill_into(&mut self, id: u32, ahead: bool, from: Option<*const u8>, uses: f64, mut batch: Option<&mut Vec<[Option<super::copy::Read>; 3]>>) -> io::Result<()> {
         let l = id as usize / self.experts;
-        if self.budget > 0 && self.taken + self.room(l) > self.budget {
+        if self.budget > 0 {
             if let Some(b) = batch.as_deref_mut().filter(|b| !b.is_empty()) {
+                sort_reads_lba(b, !ahead);
                 self.readers.push_many(std::mem::take(b), !ahead);
             }
         }
         // Everything asked for in this call carries `now`, so the oldest slot is never one of them.
-        let slot = if self.budget > 0 { self.slot_by_bytes(l)? } else { self.next_to_go(None).expect("RAM holds no experts") };
+        let mut mark_keep = false;
+        let slot = if self.pp_stage.is_some() {
+            let (is_keep, normal_kept, ring_slot) = {
+                let st = self.pp_stage.as_mut().unwrap();
+                let is_keep = l == st.layer && st.kept_this_layer < st.quota && st.layer_keep.contains(&id);
+                let normal_kept = if is_keep {
+                    (0..self.slots).map(|s| self.pinned[s] || st.keep[s] || st.in_ring[s]).collect::<Vec<_>>()
+                } else {
+                    vec![]
+                };
+                let s = st.ring[st.cursor % st.ring.len()];
+                (is_keep, normal_kept, s)
+            };
+            if is_keep {
+                if let Some(s) = self.next_to_go(Some(&normal_kept)) {
+                    mark_keep = true;
+                    s
+                } else {
+                    self.pp_stage.as_mut().unwrap().cursor += 1;
+                    ring_slot
+                }
+            } else {
+                self.pp_stage.as_mut().unwrap().cursor += 1;
+                ring_slot
+            }
+        } else if self.budget > 0 {
+            self.slot_by_bytes(l)?
+        } else {
+            self.next_to_go(None).expect("RAM holds no experts")
+        };
+        if mark_keep {
+            if let Some(st) = self.pp_stage.as_mut() {
+                st.keep[slot] = true;
+                st.kept_this_layer += 1;
+            }
+        }
         // If `slot` has reads sitting in `batch` (possible when a call asks for more experts than RAM has slots),
         // flush `batch` first so `empty(slot)` can wait for them instead of deadlocking.
         if self.pending[slot] > 0 {
@@ -455,6 +577,7 @@ impl Store {
                 break;
             }
         }
+        sort_reads_lba(&mut batch, true);
         self.readers.push_many(batch, true);
         res
     }
@@ -528,13 +651,30 @@ impl Store {
     /// and counts, as `prefetch` would have. With small RAM it is read, as RAM holds another form.
     pub fn prefetch_from(&mut self, ids: &[(u32, Option<*const u8>)]) -> io::Result<()> {
         while self.finish(false)? {}
+        let mut batch = Vec::new();
+        let mut res = Ok(());
         for &(id, from) in ids {
             if self.slot_of[id as usize] == NONE {
-                self.fill(id, true, from.filter(|_| !self.small() && self.copied.is_some()), 0.0)?;
+                let copy_from = from.filter(|_| !self.small() && self.copied.is_some());
+                let r = if copy_from.is_some() {
+                    if !batch.is_empty() {
+                        sort_reads_lba(&mut batch, false);
+                        self.readers.push_many(std::mem::take(&mut batch), false);
+                    }
+                    self.fill(id, true, copy_from, 0.0)
+                } else {
+                    self.fill_into(id, true, None, 0.0, Some(&mut batch))
+                };
+                if let Err(e) = r {
+                    res = Err(e);
+                    break;
+                }
                 self.read_ahead[0] += 1;
             }
         }
-        Ok(())
+        sort_reads_lba(&mut batch, false);
+        self.readers.push_many(batch, false);
+        res
     }
 
     /// `prefetch_from`, where those read from the file are waited for by nobody: while `hold_behind` says so the drive is not
