@@ -244,6 +244,12 @@ pub trait Model {
     fn take_saved(&mut self, _plan: &Plan, _states: &[Saved], _pictures: &[[usize; 3]], _tokens: &[u32], _fill: &mut dyn FnMut(Piece, &mut [u8]) -> io::Result<()>) -> io::Result<()> {
         Err(refused())
     }
+
+    /// Whether this model supports concurrent multi-slot execution (`KEYHOLE_AGENTS >= 2`).
+    /// Only `qwen4` overrides this; `nemo` and `glimmer` stay on the sequential path untouched.
+    fn supports_multislot(&self) -> bool {
+        false
+    }
 }
 
 /// The error of what a model has not, where it was asked for all the same.

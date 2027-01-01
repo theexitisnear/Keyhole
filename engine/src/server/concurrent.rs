@@ -10,13 +10,170 @@
 //! - Auto-`KEYHOLE_PARK` promotion: idle `ToolWait` slots older than `AUTO_PARK_AFTER` (50 ms) or
 //!   under `KvArena` pressure transition cleanly to `ParkedRam` (and unpark on `ToolReturn`).
 
+use crate::json::{object, Json};
 use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const DEFAULT_COALESCE_FAST: Duration = Duration::from_millis(12);
 pub const DEFAULT_COALESCE_SSD: Duration = Duration::from_millis(50);
 pub const AUTO_PARK_AFTER: Duration = Duration::from_millis(50);
+
+/// Optional fork mode requested via `X-Keyhole-Fork: live | turn | clean`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkMode {
+    Live,
+    Turn,
+    Clean,
+}
+
+/// Optional slot priority requested via `X-Keyhole-Priority: high | normal | low`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Priority {
+    High,
+    Normal,
+    Low,
+}
+
+/// Optional Keyhole multi-agent hints parsed from HTTP headers (`X-Keyhole-*`).
+/// Ignored by standard OpenAI/Anthropic SDKs so existing clients stay 100% compatible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KeyholeHints {
+    pub parent: Option<String>,
+    pub fork: ForkMode,
+    pub ephemeral: bool,
+    pub max_ctx: Option<usize>,
+    pub priority: Priority,
+}
+
+impl Default for KeyholeHints {
+    fn default() -> Self {
+        Self { parent: None, fork: ForkMode::Clean, ephemeral: false, max_ctx: None, priority: Priority::Normal }
+    }
+}
+
+impl KeyholeHints {
+    pub fn from_headers(headers: &[(String, String)]) -> Self {
+        let mut h = Self::default();
+        for (k, v) in headers {
+            let val = v.trim();
+            match k.to_ascii_lowercase().as_str() {
+                "x-keyhole-parent" if !val.is_empty() => h.parent = Some(val.to_string()),
+                "x-keyhole-fork" => {
+                    h.fork = match val.to_ascii_lowercase().as_str() {
+                        "live" => ForkMode::Live,
+                        "turn" => ForkMode::Turn,
+                        _ => ForkMode::Clean,
+                    };
+                }
+                "x-keyhole-ephemeral" => h.ephemeral = val == "1" || val.eq_ignore_ascii_case("true"),
+                "x-keyhole-max-ctx" => h.max_ctx = val.parse::<usize>().ok().filter(|&n| n >= 256),
+                "x-keyhole-priority" => {
+                    h.priority = match val.to_ascii_lowercase().as_str() {
+                        "high" => Priority::High,
+                        "low" => Priority::Low,
+                        _ => Priority::Normal,
+                    };
+                }
+                _ => {}
+            }
+        }
+        h
+    }
+}
+
+/// Public snapshot served by `GET /v1/slots` (zero overhead when `slots.len() <= 1`).
+#[derive(Clone, Debug, Default)]
+pub struct SlotInfo {
+    pub id: u64,
+    pub role: String,
+    pub state: String,
+    pub pos: usize,
+    pub max_ctx: usize,
+    pub tok_s: f64,
+    pub parent_id: Option<u64>,
+    pub cow_tokens: usize,
+    pub lookup_hits: usize,
+    pub eta_s: f64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SlotSnapshot {
+    pub agg_tok_s: f64,
+    pub solo_ref_tok_s: f64,
+    pub vram_experts_pct: f64,
+    pub vram_slots_mb: f64,
+    pub slots: Vec<SlotInfo>,
+}
+
+impl SlotSnapshot {
+    pub fn to_json(&self) -> String {
+        let items: Vec<Json> = self
+            .slots
+            .iter()
+            .map(|s| {
+                object([
+                    ("id", Json::Number(s.id.to_string())),
+                    ("role", s.role.as_str().into()),
+                    ("state", s.state.as_str().into()),
+                    ("pos", (s.pos).into()),
+                    ("max_ctx", (s.max_ctx).into()),
+                    ("tok_s", Json::Number(format!("{:.2}", s.tok_s))),
+                    ("parent_id", s.parent_id.map_or(Json::Null, |p| Json::Number(p.to_string()))),
+                    ("cow_tokens", (s.cow_tokens).into()),
+                    ("lookup_hits", (s.lookup_hits).into()),
+                    ("eta_s", Json::Number(format!("{:.2}", s.eta_s))),
+                    ("reason", s.reason.as_str().into()),
+                ])
+            })
+            .collect();
+        object([
+            ("agg_tok_s", Json::Number(format!("{:.2}", self.agg_tok_s))),
+            ("solo_ref_tok_s", Json::Number(format!("{:.2}", self.solo_ref_tok_s))),
+            ("vram_experts_pct", Json::Number(format!("{:.1}", self.vram_experts_pct))),
+            ("vram_slots_mb", Json::Number(format!("{:.1}", self.vram_slots_mb))),
+            ("slots", Json::Array(items)),
+        ])
+        .to_string()
+    }
+}
+
+/// Thread-safe handle shared between `door.rs` HTTP handlers and the engine loop.
+#[derive(Clone, Default)]
+pub struct SlotRegistry {
+    snap: Arc<Mutex<SlotSnapshot>>,
+    pending_actions: Arc<Mutex<Vec<(u64, &'static str)>>>,
+}
+
+impl SlotRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn json(&self) -> String {
+        self.snap.lock().unwrap().to_json()
+    }
+
+    pub fn update(&self, snap: SlotSnapshot) {
+        *self.snap.lock().unwrap() = snap;
+    }
+
+    pub fn request_action(&self, id: u64, action: &'static str) -> bool {
+        let s = self.snap.lock().unwrap();
+        let exists = s.slots.is_empty() || s.slots.iter().any(|x| x.id == id);
+        drop(s);
+        if exists {
+            self.pending_actions.lock().unwrap().push((id, action));
+        }
+        exists
+    }
+
+    pub fn drain_actions(&self) -> Vec<(u64, &'static str)> {
+        std::mem::take(&mut *self.pending_actions.lock().unwrap())
+    }
+}
 
 /// Token / lifecycle event streamed to one client's HTTP/SSE worker thread.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -363,5 +520,37 @@ mod tests {
         c.drain_cmds();
         assert!(c.parked_ids.is_empty());
         assert_eq!(c.plan_tick(Instant::now()), TickAction::FlushPp(vec![10]));
+    }
+
+    #[test]
+    fn hints_parsing_and_slot_registry_json() {
+        let headers = vec![
+            ("X-Keyhole-Parent".to_string(), "active".to_string()),
+            ("X-Keyhole-Fork".to_string(), "live".to_string()),
+            ("X-Keyhole-Ephemeral".to_string(), "1".to_string()),
+            ("X-Keyhole-Max-Ctx".to_string(), "8192".to_string()),
+            ("X-Keyhole-Priority".to_string(), "low".to_string()),
+        ];
+        let h = KeyholeHints::from_headers(&headers);
+        assert_eq!(h.parent.as_deref(), Some("active"));
+        assert_eq!(h.fork, ForkMode::Live);
+        assert!(h.ephemeral);
+        assert_eq!(h.max_ctx, Some(8192));
+        assert_eq!(h.priority, Priority::Low);
+
+        let reg = SlotRegistry::new();
+        reg.update(SlotSnapshot {
+            agg_tok_s: 318.0,
+            solo_ref_tok_s: 127.0,
+            vram_experts_pct: 81.0,
+            vram_slots_mb: 191.4,
+            slots: vec![SlotInfo { id: 7, role: "side".into(), state: "writing".into(), pos: 600, max_ctx: 8192, tok_s: 70.0, parent_id: Some(0), cow_tokens: 14200, lookup_hits: 18, eta_s: 0.0, reason: String::new() }],
+        });
+        let j = reg.json();
+        assert!(j.contains("\"agg_tok_s\":318.00"));
+        assert!(j.contains("\"cow_tokens\":14200"));
+        assert!(reg.request_action(7, "cancel"));
+        assert!(!reg.request_action(999, "cancel"));
+        assert_eq!(reg.drain_actions(), vec![(7, "cancel")]);
     }
 }

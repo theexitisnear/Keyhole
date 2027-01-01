@@ -148,6 +148,7 @@ struct Served {
     reads: OnceLock<Reads>,   // what it takes to look at a request that waits, there with it
     looks: Mutex<()>,         // one such look at a time: a body read takes as much memory again, and `http::HELD_MOST` bounds the bodies alone
     busy: AtomicBool,         // a request is with the model
+    slots: super::concurrent::SlotRegistry, // public snapshot & cancel/park queue for /v1/slots
     line: Line,               // the requests that wait for it
     bodies: Arc<Bodies>,      // those being read, those in the model's line and the one with the model
 }
@@ -545,6 +546,26 @@ fn answer(s: TcpStream, taken: Instant, served: &Arc<Served>, lan: &Arc<Lan>) {
             return match served.models.get() {
                 Some(_) => say(200, &object([("status", "ok".into()), ("busy", Json::Bool(served.busy.load(Relaxed))), ("tune", served.tune.get().copied().unwrap_or("none").into())]).to_string()),
                 None => say(503, &object([("status", "loading".into())]).to_string()),
+            };
+        }
+        ("GET", "/v1/slots") => {
+            return say(200, &served.slots.json());
+        }
+        ("POST", p) if p.starts_with("/v1/slots/") => {
+            let rest = &p["/v1/slots/".len()..];
+            let mut parts = rest.split('/');
+            let id = parts.next().and_then(|s| s.parse::<u64>().ok());
+            let act = match parts.next() {
+                Some("cancel") => Some("cancel"),
+                Some("park") => Some("park"),
+                _ => None,
+            };
+            return match (id, act, parts.next()) {
+                (Some(id), Some(act), None) if served.slots.request_action(id, act) => {
+                    say(200, &object([("ok", Json::Bool(true)), ("id", Json::Number(id.to_string())), ("action", act.into())]).to_string())
+                }
+                (Some(_), Some(_), None) => say(404, &object([("error", "slot not found".into())]).to_string()),
+                _ => say(404, &object([("error", "expected POST /v1/slots/{id}/cancel or /park".into())]).to_string()),
             };
         }
         ("GET", one) if one.starts_with("/models/") => {
