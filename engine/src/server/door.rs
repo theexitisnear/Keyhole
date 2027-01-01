@@ -107,6 +107,16 @@ impl Line {
         first
     }
 
+    /// The first request if one is waiting right now (non-blocking, used by the concurrent loop).
+    fn try_first(&self) -> Option<Asked> {
+        let mut waits = self.waits.lock().unwrap();
+        let first = (!waits.is_empty()).then(|| waits.remove(0).1);
+        if first.is_some() {
+            self.went.notify_all();
+        }
+        first
+    }
+
     /// Whether request `n` is still in the line, asked for as long as `most` until it is not.
     fn stays(&self, n: u64, most: Duration) -> bool {
         let there = |w: &mut Vec<(u64, Asked)>| w.iter().any(|(k, _)| *k == n);
@@ -239,6 +249,18 @@ impl Door {
     /// What reading a request takes, for those that wait from here on (`beside`).
     pub(super) fn reads(&self, reads: Reads) {
         let _ = self.served.reads.set(reads);
+    }
+
+    /// Non-blocking poll for the next request whose client is still connected (used by the
+    /// continuous multi-agent loop between ticks).
+    #[allow(dead_code)]
+    pub(super) fn try_next(&self) -> Option<Asked> {
+        loop {
+            let asked = self.served.line.try_first()?;
+            if let Some(live) = self.taken(asked) {
+                return Some(live);
+            }
+        }
     }
 
     /// Waits for the next request for the model; the one before it is done with. A request whose client went away while

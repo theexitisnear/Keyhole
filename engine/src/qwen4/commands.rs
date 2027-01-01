@@ -1269,6 +1269,7 @@ pub fn command(args: &[String]) -> io::Result<()> {
             let agent_sim = args.iter().any(|a| a == "--agent-sim");
             let spec_verify = args.iter().any(|a| a == "--spec-verify");
             let spec_bench = args.iter().any(|a| a == "--spec-bench");
+            let lookup_bench = args.iter().any(|a| a == "--lookup-bench");
             let pp_len = flag("--pp-len", 256);
             let prompt_bytes = std::fs::read(path(3))?;
             let prompt: Vec<u32> = prompt_bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
@@ -1451,6 +1452,153 @@ pub fn command(args: &[String]) -> io::Result<()> {
                         );
                     }
                 }
+                return Ok(());
+            }
+            if lookup_bench {
+                // End-to-end comparison: lockstep d=0 vs Deferred-Commit DeltaNet + shared WorkspaceLookup!
+                let draft = flag("--draft", if n_agents <= 2 { 3 } else { 1 });
+                let min_match = flag("--min-match", 4);
+                let strict = args.iter().any(|a| a == "--strict-lookup");
+                let prefix = &prompt[..fork_len.min(prompt.len().saturating_sub(64))];
+                let cap_per = ((m.ctx.saturating_sub(prefix.len().next_multiple_of(4))) / n_agents) & !3;
+                let slot_ids: Vec<usize> = (0..n_agents).collect();
+                let seed_toks: Vec<u32> = (0..n_agents)
+                    .map(|i| prompt[(prefix.len() + i * 7) % prompt.len()])
+                    .collect();
+
+                // 1. Baseline lockstep d=0 (collect exact greedy tokens for parity check!).
+                m.reset();
+                if !prefix.is_empty() {
+                    m.batch(prefix, false)?;
+                    let base0 = prefix.len().next_multiple_of(4);
+                    for i in 0..n_agents {
+                        m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                    }
+                } else {
+                    for i in 0..n_agents {
+                        m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                    }
+                }
+                let mut d0_toks: Vec<Vec<u32>> = seed_toks.iter().map(|&t| vec![t]).collect();
+                let mut cur_toks = seed_toks.clone();
+                let t_d0 = Instant::now();
+                for _ in 0..gen_tokens {
+                    let next = m.multislot_step_argmax(&slot_ids, &cur_toks)?;
+                    for i in 0..n_agents {
+                        d0_toks[i].push(next[i]);
+                    }
+                    cur_toks = next;
+                }
+                let dt_d0 = t_d0.elapsed().as_secs_f64();
+                let d0_rate = (n_agents * gen_tokens) as f64 / dt_d0;
+
+                // 2. Shared WorkspaceLookup + Deferred-Commit DeltaNet (greedy T=0, exact!).
+                let mut ws = crate::lookup::WorkspaceLookup::new();
+                // Seed workspace with the entire prompt (simulating shared repo files/tool outputs).
+                ws.ingest(&prompt);
+                m.reset();
+                if !prefix.is_empty() {
+                    m.batch(prefix, false)?;
+                    let base0 = prefix.len().next_multiple_of(4);
+                    for i in 0..n_agents {
+                        m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                    }
+                } else {
+                    for i in 0..n_agents {
+                        m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                    }
+                }
+                let mut histories: Vec<Vec<u32>> = (0..n_agents)
+                    .map(|i| {
+                        let mut h = prefix.to_vec();
+                        h.push(seed_toks[i]);
+                        h
+                    })
+                    .collect();
+                let mut generated: Vec<Vec<u32>> = seed_toks.iter().map(|&t| vec![t]).collect();
+                let mut passes = 0usize;
+                let mut total_acc = 0usize;
+                let mut total_drafted = 0usize;
+                let mut total_kept = 0usize;
+                let t_ws = Instant::now();
+                while generated.iter().any(|g| g.len() - 1 < gen_tokens) {
+                    let mut active = vec![];
+                    let mut bufs: Vec<Vec<u32>> = vec![];
+                    for i in 0..n_agents {
+                        if generated[i].len() - 1 >= gen_tokens {
+                            continue;
+                        }
+                        let rem = gen_tokens - (generated[i].len() - 1);
+                        let cap_d = draft.min(rem.saturating_sub(1));
+                        let drafts = ws.propose(&histories[i], cap_d, min_match, strict);
+                        total_drafted += drafts.len();
+                        let mut slice = Vec::with_capacity(1 + drafts.len());
+                        slice.push(*generated[i].last().unwrap());
+                        slice.extend(drafts);
+                        active.push(i);
+                        bufs.push(slice);
+                    }
+                    let refs: Vec<&[u32]> = bufs.iter().map(|v| v.as_slice()).collect();
+                    let (_, ids) = m.multislot_verify(&active, &refs, true)?;
+                    passes += 1;
+                    let mut off = 0usize;
+                    for (k, &i) in active.iter().enumerate() {
+                        let len_i = bufs[k].len();
+                        let mut accepted = Vec::with_capacity(len_i);
+                        accepted.push(bufs[k][0]); // guaranteed input token
+                        let mut emitted = ids[off]; // verified next token after bufs[k][0]
+                        for lt in 1..len_i {
+                            if emitted == bufs[k][lt] {
+                                accepted.push(bufs[k][lt]);
+                                total_kept += 1;
+                                emitted = ids[off + lt];
+                            } else {
+                                break;
+                            }
+                        }
+                        let acc_n = accepted.len();
+                        total_acc += acc_n;
+                        m.multislot_commit(i, &accepted);
+                        // Record generated output (accepted drafts + verified correction/next token).
+                        for &t in &accepted[1..] {
+                            if generated[i].len() - 1 < gen_tokens {
+                                generated[i].push(t);
+                                histories[i].push(t);
+                            }
+                        }
+                        if generated[i].len() - 1 < gen_tokens {
+                            generated[i].push(emitted);
+                            histories[i].push(emitted);
+                            ws.ingest(&[emitted]);
+                        }
+                        off += len_i;
+                    }
+                }
+                let dt_ws = t_ws.elapsed().as_secs_f64();
+                let ws_rate = (n_agents * gen_tokens) as f64 / dt_ws;
+                let exact = (0..n_agents).all(|i| d0_toks[i][..=gen_tokens] == generated[i][..=gen_tokens]);
+                if !exact {
+                    for i in 0..n_agents {
+                        if let Some((p, (a, b))) = d0_toks[i].iter().zip(&generated[i]).enumerate().find(|(_, (a, b))| a != b) {
+                            println!("  LOOKUP MISMATCH slot {i} tok {p}: d0={a} ws={b}");
+                        }
+                    }
+                    return Err(io::Error::other("workspace lookup exactness mismatch"));
+                }
+                println!(
+                    "lookup-bench: agents={n_agents} draft={draft} fork={fork_len} min_match={min_match} strict={strict} | ws_ram={:.1}MB",
+                    ws.byte_size() as f64 / 1e6,
+                );
+                println!(
+                    "  d=0 lockstep: {dt_d0:.3}s ({:.2} ms/pass) = {d0_rate:.2} tok/s",
+                    dt_d0 * 1000.0 / gen_tokens as f64,
+                );
+                println!(
+                    "  ws-lookup+def: {dt_ws:.3}s ({passes} passes, {:.2} ms/pass, {:.2} tok/pass) = {ws_rate:.2} tok/s ({:.2}x vs d=0) | kept {total_kept}/{total_drafted} drafts | exact={exact}",
+                    dt_ws * 1000.0 / passes.max(1) as f64,
+                    total_acc as f64 / passes.max(1) as f64,
+                    ws_rate / d0_rate,
+                );
                 return Ok(());
             }
             let cap_per = if verify_exact {

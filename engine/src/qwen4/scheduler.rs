@@ -119,6 +119,78 @@ impl KvArena {
     }
 }
 
+/// 3-segment Radix KV mapping aligned on `BLK = 4` (24 bytes/slot, 0 overhead for `N = 1`):
+/// - Segment 0 (`[0 .. start_end_blk)`): shared `Stay::Start` (system prompt + tools).
+/// - Segment 1 (`[start_end_blk .. branch_end_blk)`): shared `Stay::Branch` (repo files / parent).
+/// - Segment 2 (`[branch_end_blk ..)`): private elastic 4k `KvArena` lease.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotSeg3 {
+    pub start_end_blk: u32,
+    pub branch_end_blk: u32,
+    pub branch_base_blk: u32,
+    pub priv_base_blk: u32,
+}
+
+impl SlotSeg3 {
+    pub fn phys_blk(&self, logical_blk: u32) -> u32 {
+        if logical_blk < self.start_end_blk {
+            logical_blk
+        } else if logical_blk < self.branch_end_blk {
+            self.branch_base_blk + (logical_blk - self.start_end_blk)
+        } else {
+            self.priv_base_blk + (logical_blk - self.branch_end_blk)
+        }
+    }
+}
+
+/// Refcounted Radix branch entry keyed by FNV-1a hash of the block-aligned prefix (`len & !3`).
+#[derive(Clone, Debug)]
+pub struct BranchEntry {
+    pub prefix_blk: u32,
+    pub base_blk: u32,
+    pub refs: u32,
+}
+
+#[derive(Default, Debug)]
+pub struct RadixBranchTable {
+    entries: std::collections::HashMap<u64, BranchEntry>,
+}
+
+impl RadixBranchTable {
+    pub fn hash_prefix(tokens: &[u32]) -> u64 {
+        let aligned = tokens.len() & !3;
+        tokens[..aligned]
+            .iter()
+            .fold(0xcbf29ce484222325u64, |h, &t| (h ^ t as u64).wrapping_mul(0x100000001b3))
+    }
+
+    pub fn insert(&mut self, prefix_hash: u64, prefix_blk: u32, base_blk: u32) {
+        self.entries
+            .entry(prefix_hash)
+            .and_modify(|e| e.refs += 1)
+            .or_insert(BranchEntry { prefix_blk, base_blk, refs: 1 });
+    }
+
+    pub fn retain(&mut self, prefix_hash: u64) -> Option<BranchEntry> {
+        let e = self.entries.get_mut(&prefix_hash)?;
+        e.refs += 1;
+        Some(e.clone())
+    }
+
+    /// Decrements refcount; returns `Some(entry)` when refcount hits 0 so the caller can release its KV lease.
+    pub fn release(&mut self, prefix_hash: u64) -> Option<BranchEntry> {
+        let refs = self.entries.get_mut(&prefix_hash).map(|e| {
+            e.refs = e.refs.saturating_sub(1);
+            e.refs
+        })?;
+        if refs == 0 {
+            self.entries.remove(&prefix_hash)
+        } else {
+            None
+        }
+    }
+}
+
 /// Runtime phase of an agent inside the scheduler.
 #[derive(Clone, Debug)]
 pub enum AgentPhase {
@@ -126,10 +198,23 @@ pub enum AgentPhase {
     PendingPp { tokens: Vec<u32>, arrived_at: Instant },
     /// Actively decoding token-by-token in lockstep `TG`, with `next_tok` ready for the next step.
     Decoding { next_tok: u32, generated: usize, max_gen: usize },
-    /// Blocked on an external tool call (keeps KV lease while parked/waiting in this prototype).
-    ToolWait,
+    /// Blocked on an external tool call (auto-parks to RAM once `since.elapsed() >= park_after`).
+    ToolWait { since: Instant },
+    /// Parked in host RAM (`park_id`) while waiting on a long tool call (> 50 ms) or VRAM pressure.
+    ParkedRam { park_id: u64 },
     /// Finished its turn/generation.
     Done,
+}
+
+/// Default delay before an idle `ToolWait` slot is automatically parked to host RAM (`KEYHOLE_PARK`).
+pub const AUTO_PARK_AFTER: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Returns `true` when `agent` has exceeded `AUTO_PARK_AFTER` (or `park_after`) and should move to RAM.
+pub fn should_auto_park(phase: &AgentPhase, park_after: std::time::Duration, arena_pressure: bool) -> bool {
+    match phase {
+        AgentPhase::ToolWait { since } => arena_pressure || since.elapsed() >= park_after,
+        _ => false,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -287,7 +372,7 @@ impl Qwen4 {
                     let mut last_toks = Vec::with_capacity(pp_indices.len());
                     for &idx in &pp_indices {
                         let a = &mut agents[idx];
-                        let prev = std::mem::replace(&mut a.phase, AgentPhase::ToolWait);
+                        let prev = std::mem::replace(&mut a.phase, AgentPhase::ToolWait { since: Instant::now() });
                         if let AgentPhase::PendingPp { mut tokens, .. } = prev {
                             let last = tokens.pop().expect("non-empty tool result");
                             slots.push(a.slot);
@@ -422,5 +507,27 @@ mod tests {
         assert_eq!(recommended_draft(2, true), 1);
         assert_eq!(recommended_draft(3, true), 0);
         assert_eq!(recommended_draft(4, true), 0);
+    }
+
+    #[test]
+    fn radix_3seg_and_auto_park() {
+        let seg = SlotSeg3 { start_end_blk: 64, branch_end_blk: 128, branch_base_blk: 200, priv_base_blk: 400 };
+        assert_eq!(seg.phys_blk(10), 10);
+        assert_eq!(seg.phys_blk(64), 200);
+        assert_eq!(seg.phys_blk(127), 263);
+        assert_eq!(seg.phys_blk(128), 400);
+        assert_eq!(seg.phys_blk(130), 402);
+
+        let mut rt = RadixBranchTable::default();
+        let h = RadixBranchTable::hash_prefix(&[1, 2, 3, 4, 5, 6, 7]);
+        rt.insert(h, 64, 200);
+        assert_eq!(rt.retain(h).unwrap().refs, 2);
+        assert!(rt.release(h).is_none());
+        assert_eq!(rt.release(h).unwrap().base_blk, 200);
+
+        let old = Instant::now() - std::time::Duration::from_millis(80);
+        assert!(should_auto_park(&AgentPhase::ToolWait { since: old }, AUTO_PARK_AFTER, false));
+        assert!(!should_auto_park(&AgentPhase::ToolWait { since: Instant::now() }, AUTO_PARK_AFTER, false));
+        assert!(should_auto_park(&AgentPhase::ToolWait { since: Instant::now() }, AUTO_PARK_AFTER, true));
     }
 }

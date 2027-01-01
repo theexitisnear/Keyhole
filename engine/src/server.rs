@@ -235,6 +235,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod ahead;
+pub mod concurrent;
 pub mod conversation;
 mod door;
 mod format;

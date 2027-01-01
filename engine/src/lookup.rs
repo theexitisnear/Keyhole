@@ -373,4 +373,138 @@ mod tests {
         assert_eq!(class(5), 2);
         assert_eq!(class(64), 7);
     }
+
+    #[test]
+    fn workspace_lookup_shares_across_agents_and_checks_ambiguity() {
+        let mut ws = WorkspaceLookup::new();
+        // Agent 0 ingests a shared repository snippet.
+        let file_tokens: Vec<u32> = (100..130).collect();
+        ws.ingest(&file_tokens);
+        // Agent 1 sees a matching 4-gram tail and gets up to 3 exact drafts copied from Agent 0!
+        assert_eq!(ws.propose(&[110, 111, 112, 113], 3, 4, false), vec![114, 115, 116]);
+        // Unambiguous mode accepts single occurrence.
+        assert_eq!(ws.propose(&[110, 111, 112, 113], 3, 4, true), vec![114, 115, 116]);
+        // Conflicting second continuation rejects under `require_unambiguous = true`,
+        // while keeping the latest continuation when `require_unambiguous = false`.
+        ws.ingest(&[110, 111, 112, 113, 999, 998, 997]);
+        assert!(ws.propose(&[110, 111, 112, 113], 3, 4, true).is_empty());
+        assert_eq!(ws.propose(&[110, 111, 112, 113], 3, 4, false), vec![999, 998, 997]);
+        // Too-short suffix (< min_match) yields nothing.
+        assert!(ws.propose(&[111, 112, 113], 3, 4, false).is_empty());
+    }
+}
+
+/// Shared cross-agent workspace 4-gram suffix index in RAM (~5 MB, L3-resident on Zen 5, 0 VRAM).
+/// Every agent's tool results and generated tokens are ingested into one linear ring buffer so
+/// sibling agents editing or summarizing the same files can draft up to `max_drafts` tokens at
+/// near-zero CPU cost (< 200 ns/slot) with 100% exact verification (`multislot_verify`).
+pub struct WorkspaceLookup {
+    /// Rolling history of ingested tokens (1 MB for 262,144 tokens).
+    ring: Vec<u32>,
+    /// Open-addressed hash table (`2^19` entries × 8 B = 4 MB): `(pos_recent, pos_prev)` of 4-gram end.
+    table: Vec<(u32, u32)>,
+    /// Monotonic count of tokens ever ingested (`ring_idx = abs_pos % WS_RING`).
+    written: u64,
+}
+
+const WS_RING: usize = 1 << 18; // 262,144 tokens = 1 MB
+const WS_TABLE: usize = 1 << 19; // 524,288 slots = 4 MB
+const WS_EMPTY: u32 = u32::MAX;
+
+impl Default for WorkspaceLookup {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WorkspaceLookup {
+    pub fn new() -> Self {
+        Self {
+            ring: vec![0; WS_RING],
+            table: vec![(WS_EMPTY, WS_EMPTY); WS_TABLE],
+            written: 0,
+        }
+    }
+
+    pub fn byte_size(&self) -> usize {
+        self.ring.len() * 4 + self.table.len() * 8
+    }
+
+    #[inline]
+    fn slot_of(h: u64) -> usize {
+        ((h ^ (h >> 32)) as usize) & (WS_TABLE - 1)
+    }
+
+    #[inline]
+    fn ring_at(&self, abs: u64) -> u32 {
+        self.ring[(abs as usize) & (WS_RING - 1)]
+    }
+
+    /// Appends `tokens` from any agent (tool output or reply) into the shared workspace index.
+    pub fn ingest(&mut self, tokens: &[u32]) {
+        for &tok in tokens {
+            let pos = self.written;
+            self.ring[(pos as usize) & (WS_RING - 1)] = tok;
+            self.written += 1;
+            if pos >= 3 {
+                let h = key((pos - 3..=pos).map(|p| self.ring_at(p)));
+                let slot = Self::slot_of(h);
+                let prev = self.table[slot].0;
+                self.table[slot] = (pos as u32, prev);
+            }
+        }
+    }
+
+    /// Proposes up to `max_drafts` tokens following the latest matching suffix of `tail`
+    /// (`tail.len() >= min_match >= 4`). When `require_unambiguous` is true (e.g. SSD-bound
+    /// Flash-Next), requires either a unique earlier occurrence or matching continuation bytes.
+    pub fn propose(&self, tail: &[u32], max_drafts: usize, min_match: usize, require_unambiguous: bool) -> Vec<u32> {
+        let min_m = min_match.max(4);
+        if max_drafts == 0 || tail.len() < min_m || self.written < min_m as u64 {
+            return vec![];
+        }
+        let n = tail.len();
+        let h = key(tail[n - 4..n].iter().copied());
+        let (p0, p1) = self.table[Self::slot_of(h)];
+        if p0 == WS_EMPTY {
+            return vec![];
+        }
+        let newest = self.written;
+        let oldest = newest.saturating_sub(WS_RING as u64);
+        let check_end = |end_u32: u32| -> Option<u64> {
+            if end_u32 == WS_EMPTY {
+                return None;
+            }
+            // Reconstruct the closest valid absolute position <= newest - 1 matching low 32 bits.
+            let end = end_u32 as u64;
+            if end >= newest || end < oldest.saturating_add(min_m as u64 - 1) || end + 1 >= newest {
+                return None;
+            }
+            for i in 0..min_m {
+                if self.ring_at(end - i as u64) != tail[n - 1 - i] {
+                    return None;
+                }
+            }
+            Some(end)
+        };
+        let Some(end0) = check_end(p0) else { return vec![] };
+        let avail = (newest - 1 - end0).min(max_drafts as u64) as usize;
+        if avail == 0 {
+            return vec![];
+        }
+        let drafts: Vec<u32> = (1..=avail).map(|k| self.ring_at(end0 + k as u64)).collect();
+        if require_unambiguous {
+            if let Some(end1) = check_end(p1) {
+                if end1 + avail as u64 >= newest {
+                    return vec![];
+                }
+                for (k, &d) in drafts.iter().enumerate() {
+                    if self.ring_at(end1 + 1 + k as u64) != d {
+                        return vec![];
+                    }
+                }
+            }
+        }
+        drafts
+    }
 }
