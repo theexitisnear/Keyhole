@@ -269,3 +269,131 @@
     font-size: var(--tiny);
     color: var(--second);
 }
+.sub-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.sub-stop[hidden] { display: none; }
+
+/* Message queue bar shown above the composer while a reply is running. */
+.queued-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-bottom: 6px;
+}
+.queued-list[hidden] { display: none; }
+.queued-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 8px;
+    border-radius: var(--r-chip);
+    background: var(--well);
+    border: 1px solid var(--line);
+    font-size: var(--tiny);
+    color: var(--second);
+}
+.queued-tag {
+    flex: none;
+    padding: 1px 6px;
+    border-radius: var(--r-chip);
+    background: var(--accent-soft);
+    color: var(--text);
+    font-weight: 600;
+}
+.queued-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.queued-rm {
+    appearance: none;
+    flex: none;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 0 3px;
+    font-size: 13px;
+}
+.queued-rm:hover { color: var(--text); }
+.queue-btn[hidden] { display: none; }
+
+/* Floating contextual selection popover (`↳ Annexe` / `⑂ Scinder`). */
+.sel-pop {
+    position: fixed;
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 3px;
+    border-radius: var(--r-control);
+    background: var(--card);
+    border: 1px solid var(--line);
+    box-shadow: var(--shadow);
+    z-index: 45;
+}
+.sel-pop[hidden] { display: none; }
+.sel-pop-btn {
+    appearance: none;
+    border: none;
+    border-radius: var(--r-chip);
+    background: transparent;
+    color: var(--text);
+    padding: 4px 8px;
+    font-size: var(--tiny);
+    cursor: pointer;
+    white-space: nowrap;
+}
+.sel-pop-btn:hover { background: var(--hover); }
+
+/* Quote chip and multi-turn split thread inside the aside drawer. */
+.aside-quote {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 8px;
+    border-left: 2px solid var(--cool);
+    border-radius: var(--r-chip);
+    background: var(--well);
+    font-size: var(--tiny);
+    color: var(--second);
+}
+.aside-quote[hidden] { display: none; }
+.aside-quote-text {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.aside-quote-rm {
+    appearance: none;
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+}
+.aside-drawer.is-split {
+    width: min(460px, calc(100vw - 28px));
+}
+.aside-msg {
+    padding: 6px 8px;
+    border-radius: var(--r-chip);
+    margin-bottom: 6px;
+    white-space: pre-wrap;
+}
+.aside-msg:last-child { margin-bottom: 0; }
+.aside-user {
+    background: var(--mine);
+    color: var(--text);
+}
+.aside-assistant {
+    background: var(--card);
+    border: 1px solid var(--line);
+    color: var(--prose);
+}

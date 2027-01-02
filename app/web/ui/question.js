@@ -44,7 +44,8 @@ export function question(item, how = {}) {
     if (item.ask.kind === "choose") return choose(item);
     const state = page.state, { kind, key, session, why } = item.ask, a = item.input ?? {}, id = `${state.chat.id} ${item.id}`;
     const wide = !session && !why && state.wide && kind !== "server"; // in a wide folder each read and write is asked, with no answer for the session
-    const [title, subject, once, forSession] = {
+    const prefix = item.ask.from === "sub-agent" ? "[Sub-agent] " : "";
+    const [rawTitle, subject, once, forSession] = {
         command: ["Run this command?", a.command, "Run once", "Allow this exact command for the session"],
         // The site by the name the host decides by (allow.mjs: the address's host, as the URL parser reads it, in its ASCII
         // form), not as the model wrote it: "https://github.com@x.example/" is x.example, and a look-alike name stays xn--.
@@ -63,6 +64,7 @@ export function question(item, how = {}) {
         tool: [`Call ${item.ask.tool}, a tool of the MCP server ${item.ask.server}, with these arguments?`, item.ask.text, "Call once", "Allow this exact call for the session"],
         server: ["Start this dev server?", a.command, "Start it", ""],
     }[kind];
+    const title = prefix + rawTitle;
     // Whether the person can have seen the whole subject is decided by the box as it is drawn, not by a count of characters
     // or lines: characters that take room but look blank, or a narrow column, make a short text tall. Until it is shown
     // whole (`shown`), the box is cut at a height of its own; where the text is taller than that, the buttons that allow

@@ -223,6 +223,11 @@ export const ADVANCED = {
         says: "Long prompts are read up to 97% faster. With 16-bit numbers on the matrix units of AMD's RX 7000 and RX 9000 cards and the Radeon 780M, 880M and 890M. On the reference PC, an RX 7900 GRE, prompts of 2,300 tokens and more go into Qwen4-35B-A3B's UD-IQ4_XS 40 to 49% faster than with this off, and those of 5,400 to 60,000 tokens into NemoChonk-Nano's IQ3_XXS 91 to 97%. No loss of quality in our tests: on long texts Qwen4-35B-A3B's reads came as close to a read in 32 bits as two of those come to each other. Should the engine end by itself before it has read a long prompt so on this PC, Keyhole starts it again with this off (KEYHOLE_READ16)." },
     savedGb: { group: "Chat", label: "Room for them, at most", unit: "GB", min: 2, max: 1000, default: 20, only: ONLY.exact, with: "saved", check: whole(2, 1000, "the room for chats"),
         says: "The most the chats kept ready take on the drive: the ones used longest ago leave first, and 10 GB of the drive always stay free. Taken at once." },
+    // Granular upper bound for sub-agent contexts (`Agent` tool / aside drawer), capped dynamically by the running engine's slot layout.
+    subagentCtx: { group: "Chat", label: "Sub-agent context cap", kind: "choice", default: "0", restart: true,
+        choices: [["0", "Auto (PC slot limit)"], ["2048", "2,048 tokens"], ["3072", "3,072 tokens"], ["4096", "4,096 tokens"], ["6144", "6,144 tokens"], ["8192", "8,192 tokens"], ["10240", "10,240 tokens"], ["12288", "12,288 tokens"], ["16384", "16,384 tokens"], ["20480", "20,480 tokens"], ["24576", "24,576 tokens"], ["32768", "32,768 tokens"], ["49152", "49,152 tokens"], ["65536", "65,536 tokens"]],
+        check: one(["0", "2048", "3072", "4096", "6144", "8192", "10240", "12288", "16384", "20480", "24576", "32768", "49152", "65536"], "the sub-agent context cap"),
+        says: "Caps the context size the main agent may assign to each parallel sub-agent (and side question). Lowering takes effect immediately on the next sub-agent; raising above the current slot partition takes effect at the next start (KEYHOLE_SUB_CTX)." },
     shed: { group: "Making room", label: "Stale steps leave from", unit: "tokens", min: 0, max: 262144, step: 1024, default: 0, only: ONLY.served, restart: true, check: whole(0, 262144, "the mark"),
         says: "From this many tokens in the prompt on, the engine holds a session's older steps in a short form and reads again what follows them (engine serve --shed). 0, the default: never; a step held short is a step the model no longer sees whole." },
     shedWhole: { group: "Making room", label: "Steps left whole", min: 1, max: 16, by: "2 (4 from 131,072 on)", only: ONLY.served, restart: true, check: whole(1, 16, "the steps left whole"),
@@ -303,6 +308,7 @@ export function launch(set, word, gpu = null) {
     if (s.port != null) env.KEYHOLE_PORT = String(s.port);
     if (s.lan && s.lanKey) env.KEYHOLE_LAN_KEY = s.lanKey;
     if (s.saved != null) env.KEYHOLE_SAVED_GB = s.saved ? String(s.savedGb) : "0"; // in the folder app.mjs names (KEYHOLE_SAVED); 0: none until the setting is on
+    if (s.subagentCtx && s.subagentCtx !== "0") env.KEYHOLE_SUB_CTX = String(s.subagentCtx);
     if (s.models) env.KEYHOLE_MODELS = s.models;
     if (s.lora) env.KEYHOLE_LORA = s.lora;
     if (s.lora35) env.KEYHOLE_LORA = s.lora35; // the two never reach one start (ONLY)

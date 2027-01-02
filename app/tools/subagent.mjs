@@ -1,7 +1,10 @@
-// Tool `Agent`: launches an ephemeral streaming sub-agent on the concurrent engine (`KEYHOLE_AGENTS >= 2`),
-// passing optional X-Keyhole-* hints (max_ctx, fork: clean|live, ephemeral: 1). Supports a bounded
-// tool-calling loop over Read, Write, Edit, Glob, and Grep (respecting host permissions), streams
-// live progress via `env.onProgress`, and cancels immediately when `env.signal` aborts.
+// Tool `Agent`: launches an async ephemeral sub-agent on the concurrent engine (`KEYHOLE_AGENTS >= 2`),
+// or inspects / waits on / stops an existing sub-agent via `job_id`.
+//   - Defaults to non-blocking launch (`wait_s: 0`) so the main agent can launch several sub-agents
+//     and keep working, then check them later or pass `wait_s` (e.g. 60) when blocking is desired.
+//   - Returns output only by default; `include_reasoning: true` fetches `<think>` strictly on demand.
+//   - Clamps `max_ctx` to the PC-aware granular ceiling configured in Settings (`env.subagentMaxCtx`).
+//   - Runs Read, Write, Edit, Glob, Grep with real Ask-first confirmations when `env.runSubTool` is provided.
 const SUB_TOOLS = [
     { type: "function", function: { name: "Read", description: "Read a file from the working folder.", parameters: { type: "object", properties: { file_path: { type: "string" }, offset: { type: "integer" }, limit: { type: "integer" } }, required: ["file_path"] } } },
     { type: "function", function: { name: "Write", description: "Create, replace or append a file in the working folder.", parameters: { type: "object", properties: { file_path: { type: "string" }, mode: { type: "string", enum: ["create", "append", "replace"] }, content: { type: "string" } }, required: ["file_path", "content"] } } },
@@ -11,6 +14,8 @@ const SUB_TOOLS = [
 ];
 
 const MAX_STEPS = 6;
+const MAX_WAIT_S = 300;
+const SYSTEM = "You are a concise sub-agent working on one delegated task. Use Read, Write, Edit, Glob, or Grep directly when asked. For large files, write valid JSON strings and split long writes with mode=create followed by mode=append. Keep your final reply short and factual.";
 
 async function readSseTurn(resp, onChunk) {
     const reader = resp.body.getReader();
@@ -51,56 +56,25 @@ async function readSseTurn(resp, onChunk) {
     return { content, reasoning, calls: [...calls.values()], finish, chunks };
 }
 
-export async function subagent(input, env) {
-    const task = String(input?.task ?? "").trim();
-    if (!task) throw new Error("Agent needs a non-empty task");
-    const origin = env?.engineOrigin;
-    if (!origin) throw new Error("no concurrent engine configured for Agent");
-    const maxCtx = Math.max(1024, Math.trunc(Number(input?.max_ctx) || 8192));
-    const maxTokens = Math.max(256, Math.min(8192, Math.trunc(Number(input?.max_tokens) || 4096)));
-    const fork = input?.fork === "live" ? "live" : "clean";
-    const useTools = typeof env.runSubTool === "function";
-    const headers = {
-        "content-type": "application/json",
-        "X-Keyhole-Ephemeral": "1",
-        "X-Keyhole-Max-Ctx": String(maxCtx),
-        "X-Keyhole-Priority": "normal",
-    };
-    if (fork === "live") {
-        headers["X-Keyhole-Parent"] = "active";
-        headers["X-Keyhole-Fork"] = "live";
-    }
-    const messages = [
-        { role: "system", content: "You are a concise sub-agent working on one delegated task. Use Read, Write, Edit, Glob, or Grep directly when asked. For large files, write valid JSON strings and split long writes with mode=create followed by mode=append. Keep your final reply short and factual." },
-        { role: "user", content: task },
-    ];
-    let slotId = "?", finalContent = "", finalReasoning = "", finalFinish = "", totalChunks = 0;
+async function runLoop({ origin, headers, messages, maxTokens, useTools, runSubTool, signal, onProgress }) {
+    let slotId = "?", finalContent = "", finalReasoning = "", finalFinish = "", totalChunks = 0, stepDone = 1;
     const actions = [];
     let lastEmit = 0;
-    const makeSub = (step, phase, content, reasoning) => ({
-        slotId,
-        step,
-        phase,
-        chunks: totalChunks,
-        tools: [...actions],
-        content: String(content ?? "").slice(-4000),
-        reasoning: String(reasoning ?? "").slice(-4000),
-        truncated: finalFinish === "length",
-    });
-    const emit = (force, note, sub) => {
+    const emit = (force, st) => {
         const now = Date.now();
         if (!force && now - lastEmit < 150) return;
         lastEmit = now;
-        env.onProgress?.(note, sub);
+        onProgress?.(st);
     };
 
     for (let step = 1; step <= (useTools ? MAX_STEPS : 1); step++) {
+        stepDone = step;
         const body = { messages, stream: true, max_tokens: maxTokens, ...(useTools && { tools: SUB_TOOLS }) };
         const resp = await fetch(`${origin}/v1/chat/completions`, {
             method: "POST",
             headers,
             body: JSON.stringify(body),
-            signal: env.signal,
+            signal,
         });
         if (!resp.ok) {
             const msg = await resp.text().catch(() => `HTTP ${resp.status}`);
@@ -109,18 +83,7 @@ export async function subagent(input, env) {
         slotId = resp.headers.get("x-keyhole-slot-id") ?? slotId;
         const turn = await readSseTurn(resp, (st) => {
             const phase = st.calls > 0 ? `${st.calls} tool call(s)` : st.content ? "writing" : "thinking";
-            const tail = (st.content || st.reasoning).slice(-140).replace(/\s+/g, " ");
-            const sub = {
-                slotId,
-                step,
-                phase,
-                chunks: totalChunks + st.chunks,
-                tools: [...actions],
-                content: st.content.slice(-4000),
-                reasoning: st.reasoning.slice(-4000),
-                truncated: false,
-            };
-            emit(false, `[slot #${slotId} · step ${step} · ${phase} · ${sub.chunks} chunks]${tail ? `\n${tail}` : ""}`, sub);
+            emit(false, { slotId, step, phase, chunks: totalChunks + st.chunks, tools: actions, content: st.content, reasoning: st.reasoning, truncated: false });
         });
         totalChunks += turn.chunks;
         finalContent = turn.content;
@@ -128,7 +91,6 @@ export async function subagent(input, env) {
         finalFinish = turn.finish;
 
         if (!useTools || !turn.calls.length) break;
-        // Record assistant tool_calls turn.
         messages.push({
             role: "assistant",
             content: turn.content || "",
@@ -141,9 +103,9 @@ export async function subagent(input, env) {
                 actions.push(`${c.name} (bad JSON)`);
                 continue;
             }
-            emit(true, `[slot #${slotId} · step ${step}] running ${c.name} ${args.file_path ?? args.pattern ?? ""}…`, makeSub(step, `running ${c.name}`, finalContent, finalReasoning));
+            emit(true, { slotId, step, phase: `running ${c.name}`, chunks: totalChunks, tools: actions, content: finalContent, reasoning: finalReasoning });
             try {
-                const res = await env.runSubTool(c.name, args);
+                const res = await runSubTool(c.name, args, signal);
                 actions.push(`${c.name}${args.file_path ? ` ${args.file_path}` : ""}`);
                 messages.push({ role: "tool", tool_call_id: c.id, content: String(res).slice(0, 8000) });
             } catch (e) {
@@ -153,12 +115,98 @@ export async function subagent(input, env) {
         }
     }
 
-    const head = `[sub-agent slot #${slotId}${actions.length ? ` · tools: ${actions.join(", ")}` : ""}${finalFinish === "length" ? ` · truncated at max_tokens=${maxTokens}` : ""}]`;
-    const body = finalContent.trim()
-        ? finalContent.trim()
-        : finalReasoning.trim()
-            ? `(ran out of tokens while thinking; expand Thinking to inspect)`
-            : "(empty reply)";
-    const sub = makeSub(useTools ? actions.length + 1 : 1, "done", body, finalReasoning);
-    return { text: `${head}\n${body}`, sub };
+    return {
+        slotId,
+        step: stepDone,
+        chunks: totalChunks,
+        tools: actions,
+        content: finalContent.trim(),
+        reasoning: finalReasoning,
+        truncated: finalFinish === "length",
+    };
+}
+
+export async function subagent(input, env) {
+    const jobId = input?.job_id != null && String(input.job_id).trim() !== "" ? String(input.job_id).trim() : "";
+    const waitS = Math.max(0, Math.min(MAX_WAIT_S, Number(input?.wait_s) || 0));
+    const includeReasoning = input?.include_reasoning === true;
+
+    // Inspect, wait on, or stop an existing background sub-agent job.
+    if (jobId) {
+        if (!env?.subagents) throw new Error("no sub-agent manager available");
+        if (input?.stop === true) {
+            const stopped = await env.subagents.stop(jobId, { chat: env.chat, engineOrigin: env.engineOrigin });
+            return { text: stopped.text, sub: stopped.sub };
+        }
+        const checked = await env.subagents.check(jobId, { chat: env.chat, waitMs: waitS * 1000, includeReasoning });
+        return { text: checked.text, sub: checked.sub };
+    }
+
+    const task = String(input?.task ?? "").trim();
+    if (!task) throw new Error("Agent needs task (to start) or job_id (to check/wait/stop)");
+    const origin = env?.engineOrigin;
+    if (!origin) throw new Error("no concurrent engine configured for Agent");
+
+    const pcCap = Math.max(1024, (Math.trunc(Number(env?.subagentMaxCtx?.()) || 8192)) & ~3);
+    const reqCtx = Math.trunc(Number(input?.max_ctx) || pcCap);
+    const maxCtx = Math.max(1024, Math.min(pcCap, reqCtx)) & ~3;
+    const maxTokens = Math.max(256, Math.min(8192, Math.trunc(Number(input?.max_tokens) || 4096)));
+    const fork = input?.fork === "live" ? "live" : "clean";
+    const useTools = typeof env.runSubTool === "function";
+    const headers = {
+        "content-type": "application/json",
+        "X-Keyhole-Ephemeral": "1",
+        "X-Keyhole-Max-Ctx": String(maxCtx),
+        "X-Keyhole-Priority": "normal",
+    };
+    const messages = [{ role: "system", content: SYSTEM }];
+    if (fork === "live") {
+        headers["X-Keyhole-Parent"] = "active";
+        headers["X-Keyhole-Fork"] = "live";
+        const ctxMsgs = env.liveContext?.();
+        if (Array.isArray(ctxMsgs) && ctxMsgs.length) {
+            for (const m of ctxMsgs) messages.push(m);
+        }
+    }
+    messages.push({ role: "user", content: task });
+
+    // Background job mode when the host provides `env.subagents`.
+    if (env.subagents) {
+        const job = env.subagents.create(
+            { chat: env.chat ?? "", call: env.call ?? "", task, maxCtx, maxTokens, engineOrigin: origin },
+            (_j, controls) => runLoop({
+                origin,
+                headers,
+                messages,
+                maxTokens,
+                useTools,
+                runSubTool: env.runSubTool,
+                signal: controls.signal,
+                onProgress: controls.progress,
+            }),
+        );
+        if (waitS > 0) {
+            const res = await env.subagents.check(job.id, { chat: env.chat ?? "", waitMs: waitS * 1000, includeReasoning });
+            return { text: res.text, sub: res.sub };
+        }
+        return {
+            text: `[sub-agent #${job.id} started · max_ctx=${maxCtx}${fork === "live" ? " · live fork" : ""}]\nRunning asynchronously — files are NOT written yet. Continue other work, or call Agent with job_id="${job.id}" and wait_s=60 to wait/check.`,
+            sub: env.subagents.cardOf(job),
+        };
+    }
+
+    // Fallback synchronous path for direct unit tests without host sub-agent registry.
+    const res = await runLoop({
+        origin,
+        headers,
+        messages,
+        maxTokens,
+        useTools,
+        runSubTool: env.runSubTool,
+        signal: env.signal,
+        onProgress: st => env.onProgress?.(`[slot #${st.slotId} · step ${st.step} · ${st.phase}]`, { ...st, content: st.content?.slice(-4000), reasoning: st.reasoning?.slice(-4000) }),
+    });
+    const head = `[sub-agent slot #${res.slotId}${res.tools.length ? ` · tools: ${res.tools.join(", ")}` : ""}${res.truncated ? ` · truncated at max_tokens=${maxTokens}` : ""}]`;
+    const body = res.content || (res.reasoning.trim() ? `(ran out of tokens while thinking; ${res.reasoning.length} chars)` : "(empty reply)");
+    return { text: `${head}\n${body}`, sub: { slotId: res.slotId, step: res.step, phase: "done", chunks: res.chunks, tools: res.tools, content: body.slice(-4000), reasoning: res.reasoning.slice(-4000), thinkingChars: res.reasoning.length, truncated: res.truncated, maxCtx, state: "done" } };
 }
