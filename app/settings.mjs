@@ -314,7 +314,10 @@ export function launch(set, word, gpu = null) {
     if (s.lan && s.lanKey) env.KEYHOLE_LAN_KEY = s.lanKey;
     if (s.saved != null) env.KEYHOLE_SAVED_GB = s.saved ? String(s.savedGb) : "0"; // in the folder app.mjs names (KEYHOLE_SAVED); 0: none until the setting is on
     if (s.subagentCtx && s.subagentCtx !== "0") env.KEYHOLE_SUB_CTX = String(s.subagentCtx);
-    if (s.maxAgents && s.maxAgents !== "0") env.KEYHOLE_AGENTS = String(Math.min(16, Number(s.maxAgents) + 2));
+    if (s.maxAgents && s.maxAgents !== "0") {
+        env.KEYHOLE_AGENTS = String(Math.min(16, Number(s.maxAgents) + 2));
+        env.KEYHOLE_MS_SPEC = "1";
+    }
     if (s.models) env.KEYHOLE_MODELS = s.models;
     if (s.lora) env.KEYHOLE_LORA = s.lora;
     if (s.lora35) env.KEYHOLE_LORA = s.lora35; // the two never reach one start (ONLY)
