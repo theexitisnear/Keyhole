@@ -1825,6 +1825,149 @@ pub fn command(args: &[String]) -> io::Result<()> {
                     main_acc_sum as f64 / passes.max(1) as f64,
                 );
                 let _ = side_acc_sum;
+
+                // 3. Combined: slot 0 (`main`) drafts `draft` via `Head` + side slots draft up to `side_d` via zero-VRAM `WorkspaceLookup`.
+                let side_d = flag("--side-draft", 2).min(3);
+                if side_d > 0 && n_agents >= 2 {
+                    let min_match = flag("--min-match", 3);
+                    let strict = !args.iter().any(|a| a == "--loose");
+                    let mut ws = crate::lookup::WorkspaceLookup::new();
+                    ws.ingest(&prompt);
+                    m.reset();
+                    if !prefix.is_empty() {
+                        m.batch(prefix, false)?;
+                        for i in 0..n_agents {
+                            m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                        }
+                    } else {
+                        for i in 0..n_agents {
+                            m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                        }
+                    }
+                    let mut cur_c = seed_toks.clone();
+                    let mut out_c: Vec<Vec<u32>> = cur_c.iter().map(|&t| vec![t]).collect();
+                    let mut hist_c: Vec<Vec<u32>> = (0..n_agents)
+                        .map(|i| {
+                            let mut h = prefix.to_vec();
+                            h.push(cur_c[i]);
+                            h
+                        })
+                        .collect();
+                    let mut pos_before_c = prefix.len();
+                    let (mut passes_c, mut m_kept_c, mut m_drafted_c, mut m_acc_c) = (0usize, 0usize, 0usize, 0usize);
+                    let (mut s_kept_c, mut s_drafted_c, mut s_acc_c) = (0usize, 0usize, 0usize);
+                    let mut t_head_c = 0.0f64;
+                    let mut main_drafts_c: Vec<u32> = {
+                        let slices: Vec<&[u32]> = cur_c.iter().map(std::slice::from_ref).collect();
+                        let (_, ids) = m.multislot_verify(&slots, &slices, true)?;
+                        let accepted0 = vec![cur_c[0]];
+                        m.multislot_commit(0, &accepted0);
+                        out_c[0].push(ids[0]);
+                        hist_c[0].push(ids[0]);
+                        cur_c[0] = ids[0];
+                        for i in 1..n_agents {
+                            m.multislot_commit(i, &[cur_c[i]]);
+                            cur_c[i] = ids[i];
+                            out_c[i].push(ids[i]);
+                            hist_c[i].push(ids[i]);
+                            ws.ingest(&[ids[i]]);
+                        }
+                        let d = m.multislot_draft_main(pos_before_c, &accepted0, cur_c[0], draft)?;
+                        pos_before_c += 1;
+                        d
+                    };
+                    let t_comb = Instant::now();
+                    while out_c[0].len() <= gen_tokens + 1 {
+                        let mut bufs: Vec<Vec<u32>> = Vec::with_capacity(n_agents);
+                        let mut main_slice = Vec::with_capacity(1 + main_drafts_c.len());
+                        main_slice.push(cur_c[0]);
+                        main_slice.extend_from_slice(&main_drafts_c);
+                        bufs.push(main_slice);
+                        for i in 1..n_agents {
+                            let drafts_s = ws.propose(&hist_c[i], side_d, min_match, strict);
+                            s_drafted_c += drafts_s.len();
+                            let mut ss = Vec::with_capacity(1 + drafts_s.len());
+                            ss.push(cur_c[i]);
+                            ss.extend(drafts_s);
+                            bufs.push(ss);
+                        }
+                        let refs: Vec<&[u32]> = bufs.iter().map(|v| v.as_slice()).collect();
+                        let (_, ids) = m.multislot_verify(&slots, &refs, true)?;
+                        passes_c += 1;
+
+                        let mut acc_main = 1usize;
+                        while acc_main <= main_drafts_c.len() && ids[acc_main - 1] == main_drafts_c[acc_main - 1] {
+                            acc_main += 1;
+                        }
+                        let next_main = ids[acc_main - 1];
+                        let accepted_main = bufs[0][..acc_main].to_vec();
+                        m.multislot_commit(0, &accepted_main);
+                        for &tok in &accepted_main[1..] {
+                            out_c[0].push(tok);
+                            hist_c[0].push(tok);
+                        }
+                        if out_c[0].len() <= gen_tokens + 1 {
+                            out_c[0].push(next_main);
+                            hist_c[0].push(next_main);
+                        }
+                        m_drafted_c += main_drafts_c.len();
+                        m_kept_c += acc_main - 1;
+                        m_acc_c += acc_main;
+                        let mut off = bufs[0].len();
+                        for i in 1..n_agents {
+                            let len_i = bufs[i].len();
+                            let mut acc_s = vec![bufs[i][0]];
+                            let mut emitted = ids[off];
+                            for lt in 1..len_i {
+                                if emitted == bufs[i][lt] {
+                                    acc_s.push(bufs[i][lt]);
+                                    s_kept_c += 1;
+                                    emitted = ids[off + lt];
+                                } else {
+                                    break;
+                                }
+                            }
+                            s_acc_c += acc_s.len();
+                            m.multislot_commit(i, &acc_s);
+                            for &t in &acc_s[1..] {
+                                out_c[i].push(t);
+                                hist_c[i].push(t);
+                            }
+                            out_c[i].push(emitted);
+                            hist_c[i].push(emitted);
+                            ws.ingest(&[emitted]);
+                            cur_c[i] = emitted;
+                            off += len_i;
+                        }
+                        cur_c[0] = next_main;
+                        if out_c[0].len() > gen_tokens + 1 {
+                            break;
+                        }
+                        let th = Instant::now();
+                        main_drafts_c = m.multislot_draft_main(pos_before_c, &accepted_main, next_main, draft)?;
+                        t_head_c += th.elapsed().as_secs_f64();
+                        pos_before_c += acc_main;
+                    }
+                    let dt_comb = t_comb.elapsed().as_secs_f64();
+                    let m_gen = out_c[0].len() - 2;
+                    let s_gen = (1..n_agents).map(|i| out_c[i].len() - 2).sum::<usize>();
+                    let c_rate = (m_gen + s_gen) as f64 / dt_comb;
+                    let m_rate = m_gen as f64 / dt_comb;
+                    let s_rate = s_gen as f64 / dt_comb;
+                    let cm = m_gen.min(gen_tokens);
+                    let ex_m = d0_toks[0][..=cm + 1] == out_c[0][..=cm + 1];
+                    let ex_s = (1..n_agents).all(|i| {
+                        let c = (out_c[i].len() - 2).min(gen_tokens);
+                        d0_toks[i][..=c + 1] == out_c[i][..=c + 1]
+                    });
+                    println!(
+                        "  main MTP+side WS: {dt_comb:.3}s ({passes_c} passes, {:.2} ms/pass, head {:.2} ms/pass) = {c_rate:.2} tok/s total (main={m_rate:.2}, side={s_rate:.2}) | main_acc={:.2} ({m_kept_c}/{m_drafted_c}) side_acc={:.2} ({s_kept_c}/{s_drafted_c}) | exact_main={ex_m} exact_side={ex_s}",
+                        dt_comb * 1000.0 / passes_c.max(1) as f64,
+                        t_head_c * 1000.0 / passes_c.max(1) as f64,
+                        m_acc_c as f64 / passes_c.max(1) as f64,
+                        s_acc_c as f64 / (passes_c.max(1) * (n_agents - 1)) as f64,
+                    );
+                }
                 return Ok(());
             }
             let cap_per = if verify_exact {
