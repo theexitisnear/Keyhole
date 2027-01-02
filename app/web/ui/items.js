@@ -174,7 +174,7 @@ function call(item, n) {
         el("span", { class: "went " + (item.job && item.state === "done" ? jobKind(item.job) : item.state) + (item.undone ? " undone" : "") }, outcome(item)), opener(item)];
     // Open by itself: a question, a failure, a command while it runs (in the background too), a file while the model writes it.
     const live = item.job?.state === "running";
-    const open = asking || item.state === "error" || live || (item.state === "running" && item.name === "Bash") || (item.state === "writing" && (item.name === "Write" || item.name === "Edit"));
+    const open = asking || item.state === "error" || live || (item.state === "running" && (item.name === "Bash" || item.name === "Agent")) || (item.state === "writing" && (item.name === "Write" || item.name === "Edit"));
     const node = fold(n, "tool " + item.state + (live ? " job-live" : ""), open, line, body);
     node.dataset.id = item.id;
     if (item.state === "writing") writing(node, item);

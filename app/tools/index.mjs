@@ -74,7 +74,7 @@ export const TOOLS = {
     Skill: { description: "Load a skill the system text lists, by its name: instructions to follow for the request.",
         properties: { name: { type: "string" } }, required: ["name"], run: (a, env) => env.skill(String(a.name ?? "")) },
     // Offered automatically when the running engine exposes concurrent slots (`GET /v1/slots`, KEYHOLE_AGENTS >= 2).
-    Agent: { description: "Delegate a focused sub-task to an ephemeral sub-agent running on a separate engine slot. Set fork to live to reuse the parent context or clean for an isolated slot.",
+    Agent: { description: "Delegate a focused sub-task to an ephemeral sub-agent running in parallel on a separate engine slot (with Read, Write, Edit, Glob, Grep tools; respects Ask first). Set fork to live to reuse parent context or clean for an isolated slot. Default max_tokens is 4096.",
         properties: { task: { type: "string" }, max_ctx: { type: "integer" }, max_tokens: { type: "integer" }, fork: { type: "string", enum: ["clean", "live"] } },
         required: ["task"], run: subagent },
 };

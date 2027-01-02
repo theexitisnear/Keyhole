@@ -41,7 +41,7 @@ const CHOICES = 6, choices = given => {
 
 /** The tools whose calls only read: calls of them that stand side by side in a reply, and that nobody is asked about,
  *  run together (`turn`). */
-const TOGETHER = new Set(["Read", "Glob", "Grep", "WebSearch", "WebFetch"]);
+const TOGETHER = new Set(["Read", "Glob", "Grep", "WebSearch", "WebFetch", "Agent"]);
 
 /** The share of the size at which a conversation is compacted at which the person is told so (`full`), and the share
  *  below which a conversation may be told again. */
@@ -310,7 +310,20 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
             } else if (own) out = offer.local(call.name, call.input); // a search or a description: nothing is called
             else {
                 if (call.name === "Bash") h.left.runs(h.chat.id);
-                out = await TOOLS[call.name].run(call.input, { ...h.env, signal, chat: h.chat.id, call: call.id });
+                const subEnv = call.name === "Agent" ? {
+                    onProgress: (text) => tell.patch(n, { result: text }),
+                    runSubTool: async (name, input) => {
+                        if (!["Read", "Write", "Edit", "Glob", "Grep"].includes(name)) throw new Error(`tool ${name} not available in sub-agent`);
+                        const need = decide(name, input, { ...h.allowed, output: h.jobs?.place(h.chat.id) });
+                        if (need) throw new Error(`permission required for ${name} (disable Ask first or let the main agent run it)`);
+                        const subCall = { id: `${call.id}-${Date.now()}`, name, input };
+                        const keptSub = changes.before(subCall);
+                        const r = await TOOLS[name].run(input, { ...h.env, signal, chat: h.chat.id, call: subCall.id });
+                        if (keptSub) changes.after(subCall, keptSub);
+                        return typeof r === "string" ? r : r.text;
+                    },
+                } : {};
+                out = await TOOLS[call.name].run(call.input, { ...h.env, ...subEnv, signal, chat: h.chat.id, call: call.id });
             }
             const { text, pictures = [], diff, show, after } = typeof out === "string" ? { text: out } : out;
             const undo = !!kept && changes.after(call, kept);
