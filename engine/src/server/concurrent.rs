@@ -108,6 +108,8 @@ pub struct SlotSnapshot {
     pub ctx: usize,
     pub main_max_ctx: usize,
     pub sub_max_ctx: usize,
+    pub n_slots: usize,
+    pub sub_slots: usize,
     pub slots: Vec<SlotInfo>,
 }
 
@@ -140,6 +142,8 @@ impl SlotSnapshot {
             ("ctx", (self.ctx).into()),
             ("main_max_ctx", (self.main_max_ctx).into()),
             ("sub_max_ctx", (self.sub_max_ctx).into()),
+            ("n_slots", (self.n_slots).into()),
+            ("sub_slots", (self.sub_slots).into()),
             ("slots", Json::Array(items)),
         ])
         .to_string()
@@ -879,6 +883,8 @@ impl super::Server {
                 ctx,
                 main_max_ctx,
                 sub_max_ctx,
+                n_slots,
+                sub_slots: n_slots.saturating_sub(1),
                 slots: infos,
             });
         };
@@ -951,14 +957,26 @@ impl super::Server {
                             let _ = client.refuse(&super::wire::Refusal::new(503, "all concurrent agent slots are busy"));
                             continue;
                         }
-                        let is_sub = asked.hints.ephemeral || asked.hints.parent.is_some();
+                        let is_sub = asked.hints.ephemeral || asked.hints.parent.is_some() || asked.hints.priority == Priority::Low;
+                        // Strictly reserve slot 0 for the main agent when n_slots >= 2 so parallel
+                        // sub-agents can never starve the main conversation's next turn or MTP d=1.
+                        let has_eligible = free_slots.iter().any(|&s| !is_sub || n_slots == 1 || s != 0);
+                        if !has_eligible {
+                            let msg = if is_sub {
+                                "all sub-agent slots are busy (slot 0 is reserved for main)"
+                            } else {
+                                "all concurrent agent slots are busy"
+                            };
+                            let _ = client.refuse(&super::wire::Refusal::new(503, msg));
+                            continue;
+                        }
                         let render = if api == super::Api::Chat {
                             super::request::prompt
                         } else {
                             super::messages::prompt
                         };
                         // Choose the best free slot BEFORE `judged` so main keeps its larger asymmetric window
-                        // and sub-agents stay inside compact slots 1..n_slots when available.
+                        // and sub-agents stay strictly inside compact slots 1..n_slots when n_slots >= 2.
                         let pre_parsed = match self.read(&b, render) {
                             Ok(v) => v,
                             Err(why) => {
@@ -970,6 +988,7 @@ impl super::Server {
                         let best_pos = free_slots
                             .iter()
                             .enumerate()
+                            .filter(|(_, &s)| !is_sub || n_slots == 1 || s != 0)
                             .max_by_key(|(_, &s)| {
                                 let (_, sc) = layout[s];
                                 let fits = prompt_len < sc;
@@ -1506,12 +1525,15 @@ mod tests {
             ctx: 65536,
             main_max_ctx: 40960,
             sub_max_ctx: 8192,
+            n_slots: 4,
+            sub_slots: 3,
             slots: vec![SlotInfo { id: 7, role: "side".into(), state: "writing".into(), pos: 600, max_ctx: 8192, tok_s: 70.0, parent_id: Some(0), cow_tokens: 14200, lookup_hits: 18, eta_s: 0.0, reason: String::new() }],
         });
         let j = reg.json();
         assert!(j.contains("\"agg_tok_s\":318.00"));
         assert!(j.contains("\"cow_tokens\":14200"));
         assert!(j.contains("\"sub_max_ctx\":8192"));
+        assert!(j.contains("\"sub_slots\":3"));
         assert!(reg.request_action(7, "cancel"));
         assert!(!reg.request_action(999, "cancel"));
         assert_eq!(reg.drain_actions(), vec![(7, "cancel")]);
