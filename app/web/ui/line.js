@@ -25,13 +25,12 @@ function liveliest(t) {
 }
 function agentLabel(item) {
     const named = item.sub?.name?.trim();
-    if (named) return named;
+    if (named && !/^[\d\s]+$/.test(named)) return named;
     const task = String(item.input?.task ?? "").trim();
-    const quoted = /(?:agent|rôle|role|nom|named?)?\s*["«“]([^"»”\n]{2,24})["»”]/i.exec(task);
+    const quoted = /\b(?:agent|rôle|role|nom|named?)\s*[:=]?\s*["«“]([^"»”\n]{2,24})["»”]/i.exec(task);
     if (quoted) return quoted[1].trim();
     if (item.sub?.jobId) return `#${item.sub.jobId}`;
-    const first = task.split("\n")[0];
-    return first.length > 22 ? first.slice(0, 21) + "…" : (first || "agent");
+    return "agent";
 }
 /** What the turn does now, and whether it waits for the person (its word then stands still and has no "…"). */
 function doing(t) {

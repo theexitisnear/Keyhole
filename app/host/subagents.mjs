@@ -9,10 +9,8 @@ const SHORT_TASK = 80;
 
 const nameOf = task => {
     const text = String(task ?? "").trim();
-    const quoted = /(?:agent|rôle|role|nom|named?)?\s*["«“]([^"»”\n]{2,24})["»”]/i.exec(text);
-    if (quoted) return quoted[1].trim();
-    const first = text.split("\n")[0];
-    return first.length > 22 ? first.slice(0, 21) + "…" : first;
+    const quoted = /\b(?:agent|rôle|role|nom|named?)\s*[:=]?\s*["«“]([^"»”\n]{2,24})["»”]/i.exec(text);
+    return quoted ? quoted[1].trim() : "";
 };
 const short = text => {
     const line = String(text ?? "").trim().split("\n")[0];

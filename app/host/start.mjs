@@ -164,10 +164,13 @@ export async function start(opts) {
         const was = h.multislotOn;
         try {
             const r = await fetch(`${h.engine.origin}/v1/slots`);
-            h.multislotOn = r.ok;
             if (r.ok) {
                 const snap = await r.json().catch(() => null);
-                if (snap) h.slotsMeta = { ctx: snap.ctx || 0, main_max_ctx: snap.main_max_ctx || 0, sub_max_ctx: snap.sub_max_ctx || 0, n_slots: snap.n_slots || 0, sub_slots: snap.sub_slots || 0, aside_slots: snap.aside_slots || 0 };
+                const nSlots = Number(snap?.n_slots) || 0;
+                h.multislotOn = nSlots >= 2;
+                if (snap) h.slotsMeta = { ctx: snap.ctx || 0, main_max_ctx: snap.main_max_ctx || 0, sub_max_ctx: snap.sub_max_ctx || 0, n_slots: nSlots, sub_slots: snap.sub_slots || 0, aside_slots: snap.aside_slots || 0 };
+            } else {
+                h.multislotOn = false;
             }
         } catch { h.multislotOn = false; }
         if (was !== h.multislotOn && h.pages.size) h.emitMultislot?.();

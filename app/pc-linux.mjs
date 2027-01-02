@@ -84,7 +84,18 @@ export function usage(pid, those = clients(pid)) {
         const rss = /^VmRSS:\s+(\d+)\s+kB/m.exec(read(`/proc/${pid}/status`));
         if (rss) ram = +rss[1] * 1024;
         for (const text of those) {
-            for (const [, where, value, unit] of text.matchAll(/^drm-(?:memory|resident)-(vram|gtt):\s+(\d+)(?:\s+(\w+))?/gm)) if (where === "vram" || shares) vram = (vram ?? 0) + bytesOf(value, unit);
+            // Modern amdgpu fdinfo prints both drm-memory-vram and drm-resident-vram for the same allocation;
+            // pick one instead of summing both (which doubled reported VRAM usage).
+            const vramMem = /^drm-memory-vram:\s+(\d+)(?:\s+(\w+))?/m.exec(text);
+            const vramRes = /^drm-resident-vram:\s+(\d+)(?:\s+(\w+))?/m.exec(text);
+            const v = vramMem ?? vramRes;
+            if (v) vram = (vram ?? 0) + bytesOf(v[1], v[2]);
+            if (shares) {
+                const gttMem = /^drm-memory-gtt:\s+(\d+)(?:\s+(\w+))?/m.exec(text);
+                const gttRes = /^drm-resident-gtt:\s+(\d+)(?:\s+(\w+))?/m.exec(text);
+                const g = gttMem ?? gttRes;
+                if (g) vram = (vram ?? 0) + bytesOf(g[1], g[2]);
+            }
         }
     }
     for (const c of cards()) {
