@@ -105,6 +105,9 @@ pub struct SlotSnapshot {
     pub solo_ref_tok_s: f64,
     pub vram_experts_pct: f64,
     pub vram_slots_mb: f64,
+    pub ctx: usize,
+    pub main_max_ctx: usize,
+    pub sub_max_ctx: usize,
     pub slots: Vec<SlotInfo>,
 }
 
@@ -134,6 +137,9 @@ impl SlotSnapshot {
             ("solo_ref_tok_s", Json::Number(format!("{:.2}", self.solo_ref_tok_s))),
             ("vram_experts_pct", Json::Number(format!("{:.1}", self.vram_experts_pct))),
             ("vram_slots_mb", Json::Number(format!("{:.1}", self.vram_slots_mb))),
+            ("ctx", (self.ctx).into()),
+            ("main_max_ctx", (self.main_max_ctx).into()),
+            ("sub_max_ctx", (self.sub_max_ctx).into()),
             ("slots", Json::Array(items)),
         ])
         .to_string()
@@ -475,10 +481,22 @@ impl Coordinator {
 ///   conversation keeps a deep window (e.g. 24k at `N=2, ctx=32k`, 40k at `N=4, ctx=64k`).
 /// - `slots 1..n_slots` (`sub` / `side`): compact independent windows capped at `8192` tokens.
 pub fn slot_layout(ctx: usize, n_slots: usize) -> Vec<(usize, usize)> {
+    slot_layout_with_cap(ctx, n_slots, 8192)
+}
+
+/// Asymmetric partition with an explicit upper bound on each sub-agent slot, keeping at least
+/// one third of `ctx` reserved for `slot 0` (`main`).
+pub fn slot_layout_with_cap(ctx: usize, n_slots: usize, sub_cap_max: usize) -> Vec<(usize, usize)> {
     if n_slots <= 1 {
         return vec![(0, ctx & !3)];
     }
-    let sub_cap = ((ctx / (n_slots + 1)) & !3).min(8192);
+    let max_for_subs = (ctx.saturating_mul(2) / 3) / (n_slots - 1);
+    let sub_cap = (sub_cap_max.max(256).min(max_for_subs) & !3).min(ctx / (n_slots + 1) & !3).max(256);
+    let sub_cap = if sub_cap_max > 8192 {
+        sub_cap_max.min(max_for_subs) & !3
+    } else {
+        sub_cap
+    };
     let main_cap = ctx.saturating_sub(sub_cap * (n_slots - 1)) & !3;
     let mut out = Vec::with_capacity(n_slots);
     let mut base = 0usize;
@@ -489,6 +507,15 @@ pub fn slot_layout(ctx: usize, n_slots: usize) -> Vec<(usize, usize)> {
         base += sub_cap;
     }
     out
+}
+
+fn slot_layout_env(ctx: usize, n_slots: usize) -> Vec<(usize, usize)> {
+    let cap = std::env::var("KEYHOLE_SUB_CTX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 256)
+        .unwrap_or(8192);
+    slot_layout_with_cap(ctx, n_slots, cap)
 }
 
 struct LiveSlot {
@@ -787,7 +814,9 @@ impl super::Server {
     pub(super) fn run_concurrent(&mut self, door: super::door::Door) -> std::io::Result<()> {
         let n_slots = self.m.multislot_slots();
         let ctx = self.m.ctx();
-        let layout = slot_layout(ctx, n_slots);
+        let layout = slot_layout_env(ctx, n_slots);
+        let main_max_ctx = layout[0].1;
+        let sub_max_ctx = layout.get(1).unwrap_or(&layout[0]).1;
         let pad_tok = self.m.vocab().saturating_sub(1) as u32;
         let mut free_slots: Vec<usize> = (0..n_slots).rev().collect();
         let mut slot_cache: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
@@ -835,6 +864,9 @@ impl super::Server {
                 solo_ref_tok_s: 0.0,
                 vram_experts_pct: 0.0,
                 vram_slots_mb: 0.0,
+                ctx,
+                main_max_ctx,
+                sub_max_ctx,
                 slots: infos,
             });
         };
@@ -951,7 +983,12 @@ impl super::Server {
                         let chosen_slot = free_slots[best_pos];
                         let (base_pos, raw_cap) = layout[chosen_slot];
                         let cap = asked.hints.max_ctx.map_or(raw_cap, |m| m.min(raw_cap)) & !3;
-                        let r = match super::request::judged(api, Ok(pre_parsed), &b, &self.tok, cap) {
+                        let judge_cap = if asked.hints.fork == ForkMode::Live && asked.hints.parent.is_some() {
+                            ctx
+                        } else {
+                            cap
+                        };
+                        let r = match super::request::judged(api, Ok(pre_parsed), &b, &self.tok, judge_cap) {
                             Ok(v) => v,
                             Err((_, why)) => {
                                 let _ = client.refuse(&why);
@@ -966,7 +1003,7 @@ impl super::Server {
                         let req_id = super::request_id(api, self.start, served_n);
                         let created = super::http::now();
 
-                        // 1. Live fork from an active parent slot when X-Keyhole-Parent + X-Keyhole-Fork: live match prefix.
+                        // 1. Live CoW KV fork from an active parent OR idle cached slot 0 when prefix matches exactly.
                         let mut parent_id = None;
                         let mut cow_tokens = 0usize;
                         let mut kept_tokens = 0usize;
@@ -979,20 +1016,40 @@ impl super::Server {
                                     pref.parse::<u64>().ok().and_then(|pid| active.iter().find(|x| x.id == pid))
                                 };
                                 if let Some(p) = parent {
-                                    if p.prompt.len() <= r.prompt.len()
+                                    let p_pos = self.m.multislot_slot_pos(p.slot).unwrap_or(0);
+                                    if p_pos == p.prompt.len()
+                                        && p.prompt.len() <= r.prompt.len()
                                         && r.prompt.starts_with(&p.prompt)
                                         && self.m.multislot_fork_slot_live(p.slot, slot, base_pos, cap).is_ok()
                                     {
                                         parent_id = Some(p.id);
-                                        cow_tokens = self.m.multislot_slot_pos(p.slot).unwrap_or(p.prompt.len());
-                                        kept_tokens = cow_tokens;
-                                        delta_start = p.prompt.len();
+                                        cow_tokens = p_pos;
+                                        kept_tokens = p_pos;
+                                        delta_start = p_pos;
+                                    }
+                                } else if pref == "active" && slot != 0 && free_slots.contains(&0) {
+                                    let c0 = &slot_cache[0];
+                                    if !c0.is_empty()
+                                        && c0.len() <= r.prompt.len()
+                                        && r.prompt.starts_with(c0)
+                                        && self.m.multislot_slot_pos(0) == Some(c0.len())
+                                        && self.m.multislot_fork_slot_live(0, slot, base_pos, cap).is_ok()
+                                    {
+                                        parent_id = Some(0);
+                                        cow_tokens = c0.len();
+                                        kept_tokens = c0.len();
+                                        delta_start = c0.len();
                                     }
                                 }
                             }
                         }
                         // 2. Otherwise reuse this slot's exact KV prefix cache if r.prompt strictly extends it!
                         if parent_id.is_none() {
+                            if r.prompt.len() >= cap {
+                                let _ = client.refuse(&super::wire::Refusal::new(400, format!("prompt ({}) exceeds slot max_ctx ({cap})", r.prompt.len())));
+                                free_slots.push(slot);
+                                continue;
+                            }
                             let cached = &slot_cache[slot];
                             if !cached.is_empty()
                                 && cached.len() < r.prompt.len()
@@ -1001,6 +1058,11 @@ impl super::Server {
                             {
                                 kept_tokens = cached.len();
                                 delta_start = cached.len();
+                            } else if slot == 0 && active.iter().any(|x| x.cow_tokens > 0) {
+                                // A live-forked child still reads slot 0's immutable KV prefix [0..cow_tokens).
+                                let _ = client.refuse(&super::wire::Refusal::new(503, "main slot prefix is pinned by a live fork"));
+                                free_slots.push(slot);
+                                continue;
                             } else {
                                 slot_cache[slot].clear();
                                 if let Err(e) = self.m.multislot_reset_slot(slot, base_pos, cap) {
@@ -1298,11 +1360,15 @@ mod tests {
             solo_ref_tok_s: 127.0,
             vram_experts_pct: 81.0,
             vram_slots_mb: 191.4,
+            ctx: 65536,
+            main_max_ctx: 40960,
+            sub_max_ctx: 8192,
             slots: vec![SlotInfo { id: 7, role: "side".into(), state: "writing".into(), pos: 600, max_ctx: 8192, tok_s: 70.0, parent_id: Some(0), cow_tokens: 14200, lookup_hits: 18, eta_s: 0.0, reason: String::new() }],
         });
         let j = reg.json();
         assert!(j.contains("\"agg_tok_s\":318.00"));
         assert!(j.contains("\"cow_tokens\":14200"));
+        assert!(j.contains("\"sub_max_ctx\":8192"));
         assert!(reg.request_action(7, "cancel"));
         assert!(!reg.request_action(999, "cancel"));
         assert_eq!(reg.drain_actions(), vec![(7, "cancel")]);
@@ -1320,5 +1386,9 @@ mod tests {
 
         let l4_64 = slot_layout(65536, 4);
         assert_eq!(l4_64, vec![(0, 40960), (40960, 8192), (49152, 8192), (57344, 8192)]);
+
+        let l4_64_big = slot_layout_with_cap(65536, 4, 16384);
+        assert!(l4_64_big[0].1 >= 65536 / 3);
+        assert!(l4_64_big.iter().all(|(b, c)| b % 4 == 0 && c % 4 == 0 && b + c <= 65536));
     }
 }
