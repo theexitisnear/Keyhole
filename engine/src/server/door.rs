@@ -556,11 +556,11 @@ fn answer(s: TcpStream, taken: Instant, served: &Arc<Served>, lan: &Arc<Lan>) {
                 None => say(503, &object([("status", "loading".into())]).to_string()),
             };
         }
-        ("GET", "/v1/slots") => {
+        ("GET", "/slots") => {
             return say(200, &served.slots.json());
         }
-        ("POST", p) if p.starts_with("/v1/slots/") => {
-            let rest = &p["/v1/slots/".len()..];
+        ("POST", p) if p.starts_with("/slots/") => {
+            let rest = &p["/slots/".len()..];
             let mut parts = rest.split('/');
             let id = parts.next().and_then(|s| s.parse::<u64>().ok());
             let act = match parts.next() {
