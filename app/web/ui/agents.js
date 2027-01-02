@@ -24,7 +24,7 @@ function slotLabel(s) {
 }
 
 function makePill(s, onAction) {
-    const dot = el("span", { class: `agents-dot ${s.state || "idle"}`, "aria-hidden": "true" });
+    const dot = el("span", { class: `agents-dot state-${s.state || "idle"}`, "aria-hidden": "true" });
     const speed = s.state === "writing" && s.tok_s > 0 ? ` · ${Math.round(s.tok_s)} t/s` : "";
     const stateWord = s.state === "parked" ? "RAM" : s.state === "tool" ? "Tool" : s.state === "reading" ? "Reading" : s.state === "writing" ? "Writing" : "";
     const text = el("span", { class: "agents-pill-text num" }, `${slotLabel(s)}${stateWord ? ` · ${stateWord}` : ""}${speed} · ${fmtK(s.pos)}/${fmtK(s.max_ctx)}`);
@@ -50,7 +50,7 @@ function makePill(s, onAction) {
         },
     }, "×");
     const pill = el("div", {
-        class: `agents-pill ${s.role || "sub"} ${s.state || ""}`,
+        class: `agents-pill role-${s.role || "sub"} state-${s.state || "idle"}`,
         tabIndex: 0,
         onclick: () => onAction?.(s.id, "focus"),
     }, dot, text, parkBtn, stopBtn);
@@ -83,6 +83,7 @@ export function drawAgentsStrip(snapshot, onAction) {
 
     const expPct = Math.round(snapshot.vram_experts_pct || 0);
     const slotMb = Math.round(snapshot.vram_slots_mb || 0);
+    vramBadge.hidden = expPct <= 0 && slotMb <= 0;
     vramBadge.textContent = expPct > 0 ? `VRAM: ${expPct}% Exp · ${slotMb} Mo slots` : `${slotMb} Mo slots`;
 
     const waiting = slots.find((s) => s.reason);
