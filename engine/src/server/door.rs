@@ -71,7 +71,7 @@ pub(super) struct Asked {
     pub(super) body: Arc<Vec<u8>>, // the thread beside it in the line looks at it too
     pub(super) taken: Instant, // when its connection was taken
     pub(super) hints: super::concurrent::KeyholeHints, // optional X-Keyhole-* multi-agent hints
-    streams: bool,             // the head of its stream went out while it waited
+    pub(super) streams: bool,             // the head of its stream went out while it waited
     _held: Hold,               // its body's bytes among those the server holds, until it is dropped
 }
 

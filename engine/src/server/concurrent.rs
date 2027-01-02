@@ -43,13 +43,14 @@ pub struct KeyholeHints {
     pub parent: Option<String>,
     pub fork: ForkMode,
     pub ephemeral: bool,
+    pub aside: bool,
     pub max_ctx: Option<usize>,
     pub priority: Priority,
 }
 
 impl Default for KeyholeHints {
     fn default() -> Self {
-        Self { parent: None, fork: ForkMode::Clean, ephemeral: false, max_ctx: None, priority: Priority::Normal }
+        Self { parent: None, fork: ForkMode::Clean, ephemeral: false, aside: false, max_ctx: None, priority: Priority::Normal }
     }
 }
 
@@ -68,6 +69,7 @@ impl KeyholeHints {
                     };
                 }
                 "x-keyhole-ephemeral" => h.ephemeral = val == "1" || val.eq_ignore_ascii_case("true"),
+                "x-keyhole-aside" => h.aside = val == "1" || val.eq_ignore_ascii_case("true"),
                 "x-keyhole-max-ctx" => h.max_ctx = val.parse::<usize>().ok().filter(|&n| n >= 256),
                 "x-keyhole-priority" => {
                     h.priority = match val.to_ascii_lowercase().as_str() {
@@ -110,6 +112,7 @@ pub struct SlotSnapshot {
     pub sub_max_ctx: usize,
     pub n_slots: usize,
     pub sub_slots: usize,
+    pub aside_slots: usize,
     pub slots: Vec<SlotInfo>,
 }
 
@@ -144,6 +147,7 @@ impl SlotSnapshot {
             ("sub_max_ctx", (self.sub_max_ctx).into()),
             ("n_slots", (self.n_slots).into()),
             ("sub_slots", (self.sub_slots).into()),
+            ("aside_slots", (self.aside_slots).into()),
             ("slots", Json::Array(items)),
         ])
         .to_string()
@@ -559,8 +563,13 @@ fn write_sse_head(s: &mut std::net::TcpStream, slot_id: u64) -> std::io::Result<
     use std::io::Write;
     write!(
         s,
-        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Keyhole-Slot-Id: {slot_id}\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Keyhole-Slot-Id: {slot_id}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
     )
+}
+
+fn write_sse_chunk(s: &mut std::net::TcpStream, payload: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    s.write_all(super::http::chunked(payload).as_bytes())
 }
 
 fn write_sse_event(
@@ -570,7 +579,6 @@ fn write_sse_event(
     ev: &super::conversation::Event,
 ) -> std::io::Result<()> {
     use super::conversation::Event;
-    use std::io::Write;
     match ev {
         Event::Reasoning(t) => ls.answer.reasoning.push_str(t),
         Event::Content(t) => ls.answer.content.push_str(t),
@@ -633,7 +641,7 @@ fn write_sse_event(
                     ])]),
                 ),
             ]);
-            write!(ls.sock, "data: {chunk}\n\n")
+            write_sse_chunk(&mut ls.sock, &format!("data: {chunk}\n\n"))
         }
         super::Api::Messages => {
             let idx = ls.answer.calls.len().saturating_sub(1);
@@ -646,7 +654,7 @@ fn write_sse_event(
                     Some(k) => k,
                     None => "content_block_delta",
                 };
-                write!(ls.sock, "event: {kind}\ndata: {payload}\n\n")?;
+                write_sse_chunk(&mut ls.sock, &format!("event: {kind}\ndata: {payload}\n\n"))?;
             }
             Ok(())
         }
@@ -681,7 +689,8 @@ fn write_slot_finish(ls: &mut LiveSlot, model_name: &str, start: u32, reason: &s
                         ])]),
                     ),
                 ]);
-                let _ = write!(ls.sock, "data: {chunk}\n\ndata: [DONE]\n\n");
+                let _ = write_sse_chunk(&mut ls.sock, &format!("data: {chunk}\n\ndata: [DONE]\n\n"));
+                let _ = ls.sock.write_all(b"0\r\n\r\n");
             }
             super::Api::Messages => {
                 for ev in ls.blocks.close() {
@@ -692,7 +701,7 @@ fn write_slot_finish(ls: &mut LiveSlot, model_name: &str, start: u32, reason: &s
                         Some(k) => k,
                         None => "content_block_stop",
                     };
-                    let _ = write!(ls.sock, "event: {kind}\ndata: {ev}\n\n");
+                    let _ = write_sse_chunk(&mut ls.sock, &format!("event: {kind}\ndata: {ev}\n\n"));
                 }
                 let stop_reason = match final_reason {
                     "length" => "max_tokens",
@@ -717,10 +726,13 @@ fn write_slot_finish(ls: &mut LiveSlot, model_name: &str, start: u32, reason: &s
                         ]),
                     ),
                 ]);
-                let _ = write!(
-                    ls.sock,
-                    "event: message_delta\ndata: {delta_ev}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                let _ = write_sse_chunk(
+                    &mut ls.sock,
+                    &format!(
+                        "event: message_delta\ndata: {delta_ev}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                    ),
                 );
+                let _ = ls.sock.write_all(b"0\r\n\r\n");
             }
         }
     } else {
@@ -832,7 +844,13 @@ impl super::Server {
         } else {
             0
         };
-        let use_verify = can_draft && main_d > 0 && n_slots <= 4;
+        let use_verify = can_draft && main_d > 0;
+        let aside_slot: Option<usize> = if n_slots >= 3 && std::env::var("KEYHOLE_ASIDE_SLOT").ok().as_deref() != Some("0") {
+            Some(n_slots - 1)
+        } else {
+            None
+        };
+        let sub_slots_count = n_slots.saturating_sub(1 + usize::from(aside_slot.is_some()));
         let pad_tok = self.m.vocab().saturating_sub(1) as u32;
         let mut free_slots: Vec<usize> = (0..n_slots).rev().collect();
         let mut slot_cache: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
@@ -884,7 +902,8 @@ impl super::Server {
                 main_max_ctx,
                 sub_max_ctx,
                 n_slots,
-                sub_slots: n_slots.saturating_sub(1),
+                sub_slots: sub_slots_count,
+                aside_slots: usize::from(aside_slot.is_some()),
                 slots: infos,
             });
         };
@@ -898,13 +917,14 @@ impl super::Server {
             free_slots.push(ls.slot);
         };
 
-        let sub_desc = if n_slots > 1 {
-            format!(", sub={}x{}", layout[1].1, n_slots - 1)
+        let sub_desc = if sub_slots_count > 0 {
+            format!(", sub={}x{}", layout[1].1, sub_slots_count)
         } else {
             String::new()
         };
+        let aside_desc = aside_slot.map_or(String::new(), |a| format!(", aside={} (slot {a})", layout[a].1));
         let mtp_desc = if use_verify { format!(", main MTP d={main_d}") } else { String::new() };
-        eprintln!("  multi-agent concurrent loop: {n_slots} slots [main={}{sub_desc}]{mtp_desc} (GET /v1/slots)", layout[0].1);
+        eprintln!("  multi-agent concurrent loop: {n_slots} slots [main={}{sub_desc}{aside_desc}]{mtp_desc} (GET /v1/slots)", layout[0].1);
         // Publish initial snapshot immediately so `/v1/slots` exposes `ctx`/`main_max_ctx`/`sub_max_ctx` before request 1.
         push_snap(door.slots(), &*self.m, &active, 0.0);
         loop {
@@ -957,13 +977,29 @@ impl super::Server {
                             let _ = client.refuse(&super::wire::Refusal::new(503, "all concurrent agent slots are busy"));
                             continue;
                         }
-                        let is_sub = asked.hints.ephemeral || asked.hints.parent.is_some() || asked.hints.priority == Priority::Low;
-                        // Strictly reserve slot 0 for the main agent when n_slots >= 2 so parallel
-                        // sub-agents can never starve the main conversation's next turn or MTP d=1.
-                        let has_eligible = free_slots.iter().any(|&s| !is_sub || n_slots == 1 || s != 0);
+                        let is_aside = asked.hints.aside;
+                        let is_sub = !is_aside && (asked.hints.ephemeral || asked.hints.parent.is_some() || asked.hints.priority == Priority::Low);
+                        // Slot policy:
+                        // - `slot 0` is reserved for main when `n_slots >= 2` (never starved by sub-agents or aside).
+                        // - `aside_slot` (`n_slots - 1`, when `n_slots >= 3`) is reserved for `X-Keyhole-Aside: 1`
+                        //   so side questions stay instantly available even when main + all sub-agents are busy.
+                        let slot_allowed = |s: usize| -> bool {
+                            if n_slots == 1 {
+                                true
+                            } else if is_aside {
+                                s != 0
+                            } else if is_sub {
+                                s != 0 && Some(s) != aside_slot
+                            } else {
+                                Some(s) != aside_slot
+                            }
+                        };
+                        let has_eligible = free_slots.iter().any(|&s| slot_allowed(s));
                         if !has_eligible {
-                            let msg = if is_sub {
-                                "all sub-agent slots are busy (slot 0 is reserved for main)"
+                            let msg = if is_aside {
+                                "side-question slot is busy"
+                            } else if is_sub {
+                                "all sub-agent slots are busy (slot 0 and aside slot are reserved)"
                             } else {
                                 "all concurrent agent slots are busy"
                             };
@@ -976,7 +1012,7 @@ impl super::Server {
                             super::messages::prompt
                         };
                         // Choose the best free slot BEFORE `judged` so main keeps its larger asymmetric window
-                        // and sub-agents stay strictly inside compact slots 1..n_slots when n_slots >= 2.
+                        // and sub-agents stay strictly inside compact slots while leaving `aside_slot` open.
                         let pre_parsed = match self.read(&b, render) {
                             Ok(v) => v,
                             Err(why) => {
@@ -988,12 +1024,12 @@ impl super::Server {
                         let best_pos = free_slots
                             .iter()
                             .enumerate()
-                            .filter(|(_, &s)| !is_sub || n_slots == 1 || s != 0)
+                            .filter(|(_, &s)| slot_allowed(s))
                             .max_by_key(|(_, &s)| {
                                 let (_, sc) = layout[s];
                                 let fits = prompt_len < sc;
                                 let c = &slot_cache[s];
-                                let prefix = if !is_sub
+                                let prefix = if !is_sub && !is_aside
                                     && !c.is_empty()
                                     && c.len() < prompt_len
                                     && pre_parsed.prompt.starts_with(c)
@@ -1003,11 +1039,11 @@ impl super::Server {
                                 } else {
                                     0
                                 };
-                                let role_rank = if is_sub {
-                                    // Prefer compact sub-slots (1..n_slots) over slot 0 (main).
+                                let role_rank = if is_aside {
+                                    if Some(s) == aside_slot { 3 } else { 1 }
+                                } else if is_sub {
                                     if s != 0 { 2 } else { 0 }
                                 } else {
-                                    // Prefer slot 0 (main's large window).
                                     if s == 0 { 2 } else { 1 }
                                 };
                                 (fits as usize, role_rank, prefix, sc)
@@ -1045,7 +1081,7 @@ impl super::Server {
                         if asked.hints.fork == ForkMode::Live {
                             if let Some(pref) = asked.hints.parent.as_deref() {
                                 let parent = if pref == "active" {
-                                    active.first()
+                                    active.iter().find(|x| x.slot == 0).or_else(|| active.first())
                                 } else {
                                     pref.parse::<u64>().ok().and_then(|pid| active.iter().find(|x| x.id == pid))
                                 };
@@ -1108,12 +1144,13 @@ impl super::Server {
                         }
                         let mut sock = asked.s;
                         if r.stream {
-                            if write_sse_head(&mut sock, id).is_err() {
+                            // `door::beside` may already have opened a chunked SSE stream (with keep-alive pings)
+                            // while this request waited >= PATIENCE (2s); never write a second HTTP header into it.
+                            if !asked.streams && write_sse_head(&mut sock, id).is_err() {
                                 free_slots.push(slot);
                                 continue;
                             }
                             if api == super::Api::Messages {
-                                use std::io::Write;
                                 let ms = object([
                                     ("type", "message_start".into()),
                                     (
@@ -1136,7 +1173,7 @@ impl super::Server {
                                         ]),
                                     ),
                                 ]);
-                                if write!(sock, "event: message_start\ndata: {ms}\n\n").is_err() {
+                                if write_sse_chunk(&mut sock, &format!("event: message_start\ndata: {ms}\n\n")).is_err() {
                                     free_slots.push(slot);
                                     continue;
                                 }
@@ -1506,6 +1543,7 @@ mod tests {
             ("X-Keyhole-Parent".to_string(), "active".to_string()),
             ("X-Keyhole-Fork".to_string(), "live".to_string()),
             ("X-Keyhole-Ephemeral".to_string(), "1".to_string()),
+            ("X-Keyhole-Aside".to_string(), "1".to_string()),
             ("X-Keyhole-Max-Ctx".to_string(), "8192".to_string()),
             ("X-Keyhole-Priority".to_string(), "low".to_string()),
         ];
@@ -1513,6 +1551,7 @@ mod tests {
         assert_eq!(h.parent.as_deref(), Some("active"));
         assert_eq!(h.fork, ForkMode::Live);
         assert!(h.ephemeral);
+        assert!(h.aside);
         assert_eq!(h.max_ctx, Some(8192));
         assert_eq!(h.priority, Priority::Low);
 
@@ -1526,14 +1565,16 @@ mod tests {
             main_max_ctx: 40960,
             sub_max_ctx: 8192,
             n_slots: 4,
-            sub_slots: 3,
+            sub_slots: 2,
+            aside_slots: 1,
             slots: vec![SlotInfo { id: 7, role: "side".into(), state: "writing".into(), pos: 600, max_ctx: 8192, tok_s: 70.0, parent_id: Some(0), cow_tokens: 14200, lookup_hits: 18, eta_s: 0.0, reason: String::new() }],
         });
         let j = reg.json();
         assert!(j.contains("\"agg_tok_s\":318.00"));
         assert!(j.contains("\"cow_tokens\":14200"));
         assert!(j.contains("\"sub_max_ctx\":8192"));
-        assert!(j.contains("\"sub_slots\":3"));
+        assert!(j.contains("\"sub_slots\":2"));
+        assert!(j.contains("\"aside_slots\":1"));
         assert!(reg.request_action(7, "cancel"));
         assert!(!reg.request_action(999, "cancel"));
         assert_eq!(reg.drain_actions(), vec![(7, "cancel")]);
@@ -1555,5 +1596,103 @@ mod tests {
         let l4_64_big = slot_layout_with_cap(65536, 4, 16384);
         assert!(l4_64_big[0].1 >= 65536 / 3);
         assert!(l4_64_big.iter().all(|(b, c)| b % 4 == 0 && c % 4 == 0 && b + c <= 65536));
+    }
+
+    #[test]
+    fn concurrent_sse_chunked_framing_handles_door_keepalive() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        let decode_chunks = |mut body: &[u8]| -> String {
+            let mut out = String::new();
+            loop {
+                let end = body.windows(2).position(|w| w == b"\r\n").expect("chunk size CRLF");
+                let sz_str = std::str::from_utf8(&body[..end]).expect("hex size");
+                let sz = usize::from_str_radix(sz_str, 16).expect("valid hex chunk size");
+                body = &body[end + 2..];
+                if sz == 0 {
+                    assert_eq!(body, b"\r\n");
+                    break;
+                }
+                assert!(body.len() >= sz + 2);
+                out.push_str(std::str::from_utf8(&body[..sz]).unwrap());
+                assert_eq!(&body[sz..sz + 2], b"\r\n");
+                body = &body[sz + 2..];
+            }
+            out
+        };
+        struct DummyReader;
+        impl super::super::format::Reader for DummyReader {
+            fn push(&mut self, _: u32, _: &[u8], _: bool) -> Vec<super::super::conversation::Event> { vec![] }
+            fn rest(&mut self) -> Vec<super::super::conversation::Event> { vec![] }
+            fn thinking(&self) -> bool { false }
+            fn answers(&self) -> bool { true }
+            fn called(&self) -> bool { false }
+            fn cut(&self) -> Option<String> { None }
+            fn markup(&self) -> crate::qwen::Markup { crate::qwen::Markup::default() }
+        }
+        for already_streaming in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mut client_sock = std::net::TcpStream::connect(addr).unwrap();
+            let (mut server_sock, _) = listener.accept().unwrap();
+            if already_streaming {
+                // Simulate `door::beside` opening the chunked SSE stream and sending a ping after PATIENCE.
+                let c = super::super::wire::Client::new(&server_sock, super::super::Api::Messages, false);
+                c.stream().unwrap();
+                c.alive("waiting").unwrap();
+            } else {
+                write_sse_head(&mut server_sock, 42).unwrap();
+            }
+            write_sse_chunk(&mut server_sock, "event: message_start\ndata: {\"type\":\"message_start\"}\n\n").unwrap();
+            let mut ls = LiveSlot {
+                id: 42,
+                slot: 0,
+                api: super::super::Api::Messages,
+                stream: true,
+                sock: server_sock,
+                req_id: "msg_test".into(),
+                served_n: 1,
+                created: 0,
+                hints: KeyholeHints::default(),
+                parent_id: None,
+                cow_tokens: 0,
+                kept_tokens: 0,
+                base_pos: 0,
+                cap: 4096,
+                prompt: vec![1, 2],
+                history: vec![1, 2],
+                pending_pp: vec![],
+                last_token: None,
+                main_draft: None,
+                main_pos_before: 0,
+                generated: 1,
+                max_tokens: 16,
+                pad_run: 0,
+                reader: Box::new(DummyReader),
+                blocks: super::super::messages::Blocks::default(),
+                answer: super::super::generate::Answer::default(),
+                prefilled: true,
+                arrived_at: Instant::now(),
+                started_tg: None,
+                can_cache: false,
+            };
+            write_sse_event(&mut ls, "test", 0, &super::super::conversation::Event::Content("hi".into())).unwrap();
+            write_slot_finish(&mut ls, "test", 0, "stop");
+            drop(ls);
+
+            let mut raw = Vec::new();
+            client_sock.read_to_end(&mut raw).unwrap();
+            let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let head = std::str::from_utf8(&raw[..split]).unwrap();
+            assert!(head.contains("Transfer-Encoding: chunked"));
+            assert_eq!(head.matches("HTTP/1.1 200 OK").count(), 1);
+            let body = decode_chunks(&raw[split + 4..]);
+            assert!(!body.contains("HTTP/1.1 200 OK"));
+            assert!(body.contains("message_start"));
+            assert!(body.contains("message_stop"));
+            if already_streaming {
+                assert!(body.contains("event: ping"));
+            }
+        }
     }
 }
