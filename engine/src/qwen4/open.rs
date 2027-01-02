@@ -616,12 +616,17 @@ impl Qwen4 {
         // (KEYHOLE_HALVES=0), whose halves would each move the copies on as a run of its own. The
         // state is then held in two copies, the one a run starts from and the one it writes (k::ring),
         // and the VRAM of the others goes to the experts; the convolution's window keeps its ring.
-        let one_copy = relay
+        let agents_on = std::env::var("KEYHOLE_AGENTS").ok().and_then(|v| v.parse::<usize>().ok()).is_some_and(|n| n > 0);
+        let one_copy = !agents_on
+            && relay
             && relay_short
             && copies > 1
             && std::env::var_os("KEYHOLE_HOIST").is_none_or(|v| v != "0")
             && std::env::var_os("KEYHOLE_REPLAY").is_none_or(|v| v != "0")
             && std::env::var("KEYHOLE_HALVES").is_ok_and(|v| v.parse::<usize>() == Ok(0));
+        if agents_on && std::env::var("KEYHOLE_HALVES").is_ok_and(|v| v.parse::<usize>() == Ok(0)) {
+            println!("  KEYHOLE_AGENTS enabled: disabling KEYHOLE_REPLAY/KEYHOLE_CONV_IN automatically (compatible with --draft)");
+        }
         // A short run's convolution in its delta rule's kernel (k::delta_relay_conv), and the window in a copy more, so that
         // no run writes the one it reads. KEYHOLE_CONV_IN=0: a kernel each, as before.
         let conv_in = one_copy && std::env::var_os("KEYHOLE_CONV_IN").is_none_or(|v| v != "0");
