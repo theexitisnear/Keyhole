@@ -114,7 +114,9 @@ impl Qwen4 {
             Some(_) => (head(positions), head(positions).max(head(batch))),
             None => (0, 0),
         };
-        let coming_back = self.pos == 0 && (start < self.first || start_head < self.head_first) && !self.still;
+        // In multi-slot mode (`KEYHOLE_AGENTS >= 2`), `self.pos` stays 0 while active slots live in
+        // upper KV segments; never run `come_back` or expert weights would overwrite their live KV.
+        let coming_back = self.pos == 0 && self.multislot.is_none() && (start < self.first || start_head < self.head_first) && !self.still;
         if coming_back || need > self.first || need_head > self.head_first {
             // The moves that arrive late are VRAM's before slots change hands (moves.rs `Late`):
             // a slot one of them is to come into holds no expert until then.
