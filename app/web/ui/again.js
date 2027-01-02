@@ -29,7 +29,12 @@ export function drawAgain() {
     else {
         const foot = nodeOf(n)?.querySelector(".user-foot"), line = lineOf(n);
         if (foot && edit.parentElement !== foot) foot.prepend(edit);
-        if (line && retry.parentElement !== line) line.append(retry);
+        if (line) {
+            const fk = line.querySelector(".msg-fork");
+            if (fk) {
+                if (retry.parentElement !== line || (fk.compareDocumentPosition(retry) & Node.DOCUMENT_POSITION_PRECEDING)) fk.after(retry);
+            } else if (retry.parentElement !== line) line.append(retry);
+        }
     }
     if (!editing) return void (can && slot.parentElement !== endOf(n) && endOf(n)?.append(slot));
     const user = nodeOf(n).matches(".user") ? nodeOf(n) : nodeOf(n).firstChild;

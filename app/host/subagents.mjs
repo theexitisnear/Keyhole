@@ -7,6 +7,13 @@ const MAX_OUTPUT_KEEP = 16_000;
 const CARD_TAIL = 4000;
 const SHORT_TASK = 80;
 
+const nameOf = task => {
+    const text = String(task ?? "").trim();
+    const quoted = /(?:agent|rôle|role|nom|named?)?\s*["«“]([^"»”\n]{2,24})["»”]/i.exec(text);
+    if (quoted) return quoted[1].trim();
+    const first = text.split("\n")[0];
+    return first.length > 22 ? first.slice(0, 21) + "…" : first;
+};
 const short = text => {
     const line = String(text ?? "").trim().split("\n")[0];
     return line.length > SHORT_TASK ? line.slice(0, SHORT_TASK - 3) + "..." : line;
@@ -27,6 +34,7 @@ export function subagents({ update, maxConcurrent = () => 3 }) {
 
     const cardOf = j => ({
         jobId: j.id,
+        name: j.name || "",
         slotId: j.slotId,
         step: j.step,
         phase: j.state === "running" ? j.phase : j.state,
@@ -155,7 +163,7 @@ export function subagents({ update, maxConcurrent = () => 3 }) {
             let doneResolve;
             const done = new Promise(resolve => (doneResolve = resolve));
             const j = {
-                id, chat, call, task: short(task), slotId: "?", state: "queued",
+                id, chat, call, name: nameOf(task), task: short(task), slotId: "?", state: "queued",
                 since: Date.now(), ms: 0, step: 1, phase: "queued", chunks: 0,
                 tools: [], output: "", reasoning: "", truncated: false, error: "",
                 maxCtx, maxTokens, engineOrigin, abort, waiters: [doneResolve], done, notified: false,

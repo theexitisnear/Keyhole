@@ -165,7 +165,12 @@ export function createAsideDrawer(callbacks = {}) {
                 if (!sel || sel.isCollapsed || !text || !sel.rangeCount) return hide();
                 const anchor = sel.anchorNode;
                 if (!anchor || !container.contains(anchor)) return hide();
-                const rect = sel.getRangeAt(0).getBoundingClientRect();
+                const nodeEl = n => (n?.nodeType === 1 ? n : n?.parentElement);
+                const range = sel.getRangeAt(0);
+                const startOk = nodeEl(range.startContainer)?.closest?.(".reply, .think-text");
+                const endOk = nodeEl(range.endContainer)?.closest?.(".reply, .think-text");
+                if (!startOk || !endOk || !container.contains(startOk) || !container.contains(endOk)) return hide();
+                const rect = range.getBoundingClientRect();
                 if (rect.width === 0 && rect.height === 0) return hide();
                 selectedText = text;
                 popover.hidden = false;

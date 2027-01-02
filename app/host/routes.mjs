@@ -193,7 +193,7 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
             const askCtx = Number(reqHeaders["X-Keyhole-Max-Ctx"]) || maxCap;
             reqHeaders["X-Keyhole-Max-Ctx"] = String(Math.max(1024, Math.min(maxCap, askCtx) & ~3));
             const history = Array.isArray(b.history) ? b.history.slice(-12).filter(m => (m?.role === "user" || m?.role === "assistant") && typeof m.text === "string" && m.text.trim()) : [];
-            const deltaTurns = [...history.map(m => ({ role: m.role, text: m.text })), { role: "user", text: `[Chat partagé — ne modifie pas le fil principal]\n${text}` }];
+            const deltaTurns = [...history.map(m => ({ role: m.role, text: m.text })), { role: "user", text }];
             // Live CoW fork: send through /v1/messages with parent messages + `keyhole_aside_delta` so the engine
             // shares slot 0's KV cache bit-for-bit (even mid-generation or after a draft stop) without overflowing 8k.
             if (h.link && h.chat.messages?.length) {
@@ -234,7 +234,7 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
                 .join("\n\n")
                 .slice(-10000);
             const fallbackMsgs = [
-                ...(tail ? [{ role: "system", content: `Contexte récent de la conversation principale :\n${tail}` }] : []),
+                { role: "system", content: "Tu réponds dans un chat annexe en lecture seule, sans aucun outil. Ne poursuis pas et n'exécute pas les actions du fil principal : réponds directement et brièvement à la question." + (tail ? `\n\nContexte récent de la conversation principale :\n${tail}` : "") },
                 ...history.map(m => ({ role: m.role, content: m.text })),
                 { role: "user", content: text },
             ];

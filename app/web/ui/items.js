@@ -183,9 +183,10 @@ function call(item, n) {
     const wentKind = item.job && item.state === "done" ? jobKind(item.job) : item.name === "Agent" && item.sub && item.state === "done" ? subKind(item.sub) : item.state;
     const line = [el("span", { class: "verb", "data-verb": verb }, verb), el("span", { class: "about", title: shown.title }, exact(shown.text)),
         el("span", { class: "went " + wentKind + (item.undone ? " undone" : "") }, outcome(item)), opener(item)];
-    // Open by itself: a question, a failure, a command while it runs (in the background too), a file while the model writes it.
+    // Open by itself: a question, a failure, a bash command while it runs (or a background job), a file while the model writes it.
+    // Launched `Agent` rows stay folded by default while keeping `job-live` spinner/timer on their header.
     const live = item.job?.state === "running" || (item.name === "Agent" && (item.sub?.state === "running" || item.sub?.state === "queued"));
-    const open = asking || item.state === "error" || live || (item.state === "running" && (item.name === "Bash" || item.name === "Agent")) || (item.state === "writing" && (item.name === "Write" || item.name === "Edit"));
+    const open = asking || item.state === "error" || item.job?.state === "running" || (item.state === "running" && item.name === "Bash") || (item.state === "writing" && (item.name === "Write" || item.name === "Edit"));
     const node = fold(n, "tool " + item.state + (live ? " job-live" : ""), open, line, body);
     node.dataset.id = item.id;
     if (item.state === "writing") writing(node, item);

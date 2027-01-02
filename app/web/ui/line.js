@@ -23,6 +23,16 @@ function liveliest(t) {
     lively.key = key;
     return WORDS[lively.at];
 }
+function agentLabel(item) {
+    const named = item.sub?.name?.trim();
+    if (named) return named;
+    const task = String(item.input?.task ?? "").trim();
+    const quoted = /(?:agent|rôle|role|nom|named?)?\s*["«“]([^"»”\n]{2,24})["»”]/i.exec(task);
+    if (quoted) return quoted[1].trim();
+    if (item.sub?.jobId) return `#${item.sub.jobId}`;
+    const first = task.split("\n")[0];
+    return first.length > 22 ? first.slice(0, 21) + "…" : (first || "agent");
+}
 /** What the turn does now, and whether it waits for the person (its word then stands still and has no "…"). */
 function doing(t) {
     const state = page.state, all = state.chat.items, mine = [];
@@ -54,6 +64,19 @@ function doing(t) {
     }
     if (last?.t === "think" && last.ms == null) return [`Thinking with ${t.effort || state.effort || "its own"} effort`];
     if (t.reading >= 1000) return [`Reading ${number(t.reading)} tokens${left}`]; // the engine's count of a long prompt it reads
+    const seen = new Set(), waiting = [];
+    for (const item of mine) {
+        if (item.name === "Agent" && (item.sub?.state === "running" || item.sub?.state === "queued")) {
+            const key = item.sub?.jobId ? `id:${item.sub.jobId}` : `call:${item.id}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            waiting.push(agentLabel(item));
+        }
+    }
+    if (waiting.length) {
+        const shown = waiting.length > 3 ? `${waiting.slice(0, 2).join(", ")}, +${waiting.length - 2}` : waiting.join(", ");
+        return [`Waiting for ${waiting.length === 1 ? "agent" : "agents"} ${shown}`];
+    }
     return [liveliest(t)];
 }
 /** The last turn where it did not end by itself: how it ended, how long it took and what it wrote; else nothing. */
