@@ -99,6 +99,8 @@ export function jobs({ folder, update, cap = CAP }) {
                 return sink(path.join(at, `command-${number(there.at(-1) ?? "") + 1}.log`), "command");
             } catch { return null; }
         },
+        /** All currently running background jobs across conversations. */
+        list: () => running().map(j => ({ kind: "job", id: String(j.n), n: j.n, chat: j.chat, label: short(j.command), since: j.since, path: j.path })),
         /** Whether no more may start now. */
         full: () => running().length >= MOST,
         /** Whether a job of the conversation `chat` that still runs started in the last `ms`: a server it starts may not

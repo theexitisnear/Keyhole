@@ -268,8 +268,10 @@ export function patchSub(node, item) {
 
 /** One item of the conversation as a node; the last one of a turn that has ended with the line of its end under it. */
 export const render = (item, n) => withEnd(drawn(item, n), item, n);
-/** A node with the line of its turn's end under it, where its item (the `n`th) has one; with a copy of the turn's replies. */
-export const withEnd = (node, item, n) => (item.end ? el("div", { class: "turn-last" }, node, ended(item.end, said(n) && copyButton({ cls: "msg-copy", label: "Copy the reply", text: () => said(n) }))) : node);
+/** A node with the line of its turn's end under it, where its item (the `n`th) has one; with copy & fork actions. */
+export const withEnd = (node, item, n) => (item.end ? el("div", { class: "turn-last" }, node, ended(item.end,
+    said(n) && copyButton({ cls: "msg-copy", label: "Copy the reply", text: () => said(n) }),
+    el("button", { type: "button", class: "msg-fork", title: "Forker la conversation jusqu'à ce tour", onclick: () => redraw.fork?.(n) }, "⑂ Fork"))) : node);
 /** What the model wrote in the turn that ends with the `n`th item, as it wrote it (Markdown): its replies' texts, a blank
  *  line between them, without its thinking and its calls. */
 function said(n) {

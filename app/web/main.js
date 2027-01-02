@@ -17,7 +17,9 @@ import { drawScreens, screen } from "./ui/screens.js";
 import { drawSide, side } from "./ui/side.js";
 import { strip } from "./ui/strip.js";
 import { agentsStrip, drawAgentsStrip } from "./ui/agents.js";
-import { createAsideDrawer } from "./ui/aside.js";
+import { createAsideDrawer, sideHeaders } from "./ui/aside.js";
+import { bgStrip, drawBg } from "./ui/bg.js";
+import { createForkDialog } from "./ui/fork.js";
 import { drawTop, top } from "./ui/top.js";
 import { viewer } from "./ui/viewer.js";
 
@@ -50,7 +52,7 @@ const aside = createAsideDrawer({
     },
     onSummarize: async (slotId, history = []) => {
         aside.setReply("Résumé…");
-        const headers = { "X-Keyhole-Parent": slotId ? String(slotId) : "active", "X-Keyhole-Fork": "live", "X-Keyhole-Ephemeral": "1", "X-Keyhole-Priority": "low" };
+        const headers = sideHeaders();
         const answer = await post("/api/aside", { text: "Résume ta réponse précédente en 3 lignes concises.", headers, history }).catch(() => ({ status: 500 }));
         if (answer.status === 200) { aside.setMeta(answer); aside.setReply(answer.reply || "", true); }
     },
@@ -58,14 +60,16 @@ const aside = createAsideDrawer({
         if (slotId) post("/api/slots/action", { id: slotId, action: "cancel" }).catch(() => {});
     },
 });
+const forkDialog = createForkDialog();
 aside.bindShortcut(document);
 aside.bindSelection(log);
 redraw.aside = () => aside.open();
+redraw.fork = (idx) => forkDialog.open(idx);
 
 const said = el("div", { class: "said", "aria-live": "polite" });
 // The frame: the left bar, the middle, and the right bar; with the preview pane open (pane/pane.js), the divider and the
 // pane between the middle and the right bar, which then folds to its strip.
-document.body.append(top, el("div", { class: "frame" }, rail, el("main", { class: "main" }, chatHead, agentsStrip, strips, log, composer, screen), divider, pane, side, strip), aside.popover, aside.root, said, viewer);
+document.body.append(top, el("div", { class: "frame" }, rail, el("main", { class: "main" }, chatHead, bgStrip, agentsStrip, strips, log, composer, screen), divider, pane, side, strip), aside.popover, aside.root, forkDialog.root, said, viewer);
 redraw.rail = drawRail;
 redraw.focus = focusBox;
 
@@ -95,7 +99,7 @@ function on(e) {
     if (e.type === "bench") { apply(page.state, e); return; }
     const st = page.state, n = apply(st, e), asking = e.type === "patch" && e.patch.state === "asking";
     heard(e); // the preview pane: files changed, a call ended, another conversation
-    if (e.type === "state") { drawHead(); drawRail(); drawLog(); drawComposer(); redraw.marks?.(); if (document.activeElement === document.body) focusBox(); }
+    if (e.type === "state") { drawHead(); drawBg(st.bg); drawRail(); drawLog(); drawComposer(); redraw.marks?.(); if (document.activeElement === document.body) focusBox(); }
     else if (n !== undefined) {
         if (e.type === "patch" && e.patch.state) e.patch.state === "running" ? running.set(st.chat.items[n].id, Date.now()) : running.delete(st.chat.items[n].id); // a call's start, kept while it runs
         if (e.type === "again") forget(n);
@@ -114,6 +118,7 @@ function on(e) {
     }
     else if (e.type === "status") { redraw.blank(); drawComposer(); }
     else if (e.type === "queue") { drawComposer(); return; }
+    else if (e.type === "bg") { drawBg(st.bg); return; }
     else if (e.type === "busyChats" || e.type === "askingChats" || e.type === "multislot") { drawRail(); drawTop(); return; }
     else if (e.type === "chats") { drawRail(); drawHead(); }
     else if (e.type !== "turn" && e.type !== "last") { drawHead(); drawRail(); drawComposer(); } // allow, app
@@ -132,6 +137,7 @@ focusBox();
 setInterval(() => {
     const st = page.state, rows = runningRows(), jobs = document.querySelectorAll(".tool.job-live");
     const loading = st.app && ["waiting", "starting", "loading"].includes(st.app.phase);
+    if ((st.bg?.length ?? 0) > 0) drawBg(st.bg);
     if (!loading && !st.busy && !rows.length && !jobs.length && !underWay(st.app?.bench?.job)) return;
     drawTop();
     drawScreens();
@@ -146,7 +152,7 @@ setInterval(() => {
 setInterval(() => page.state.busy && drawLine(), 250);
 let slotsShown = 0;
 setInterval(async () => {
-    if (!page.token || (!page.state.busy && aside.root.hidden && slotsShown <= 1)) return;
+    if (!page.token || (!page.state.busy && !(page.state.busyChats?.length) && aside.root.hidden && slotsShown <= 1)) return;
     const snap = await post("/api/slots").catch(() => null);
     if (!snap || snap.status !== 200) return;
     slotsShown = snap.slots?.length ?? 0;

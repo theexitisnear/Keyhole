@@ -115,18 +115,24 @@ export function tell(h) {
     };
 
     const listed = () => emit({ type: "chats", chats: h.chats });
+    const bg = () => {
+        const list = h.bgList?.() ?? [];
+        const key = JSON.stringify(list);
+        if (key !== h.shownBg) emit({ type: "bg", bg: JSON.parse((h.shownBg = key)) });
+    };
     const snapshot = () => {
         const r = h.activeRt();
         release(r, true); // snapshot already carries full `items`
         r.toldTurn = "";
-        const busyList = h.busyChats(), askList = h.askingChats();
+        const busyList = h.busyChats(), askList = h.askingChats(), bgList = h.bgList?.() ?? [];
         h.shownBusy = JSON.stringify(busyList);
         h.shownAsking = JSON.stringify(askList);
+        h.shownBg = JSON.stringify(bgList);
         return { type: "state", chat: { id: r.chat.id, title: r.chat.title, folder: r.chat.folder, items: r.chat.items }, last: last(r), busy: r.busy,
-            multislot: h.multislot?.() === true, busyChats: busyList, askingChats: askList,
+            multislot: h.multislot?.() === true, busyChats: busyList, askingChats: askList, bg: bgList,
             queue: (h.queue?.get(r.chat.id) ?? []).map(({ id, text, at, pictures }) => ({ id, text, at, images: pictures?.length ?? 0 })),
             allow: h.allowed.all, folder: h.root, wide: h.allowed.wide, effort: h.opts.effort, status: view(), turn: turnView(r), chats: h.chats, files: h.files?.(r.chat) ?? null, preview: h.preview?.base ?? "", network: h.previewNetwork === true, version: VERSION, ...(h.app && { app: h.app.view() }) };
     };
 
-    return { emit, nudge, soon, add, patch, more, drop, note, view, status, working, turnView, told, listed, snapshot, chatStates };
+    return { emit, nudge, soon, add, patch, more, drop, note, view, status, working, turnView, told, listed, snapshot, chatStates, bg };
 }

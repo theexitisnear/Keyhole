@@ -67,7 +67,7 @@ async function think(word) {
     drawComposer();
 }
 const under = el("p", { class: "under" });
-const asideBtn = el("button", { type: "button", class: "icon-btn aside-btn", title: "Question annexe sans interrompre (Ctrl+K)", "aria-label": "Question annexe", hidden: true, onclick: () => redraw.aside?.() }, "↳ Annexe");
+const asideBtn = el("button", { type: "button", class: "icon-btn aside-btn", title: "Ouvrir le chat partagé CoW (Ctrl+K)", "aria-label": "Chat partagé", hidden: true, onclick: () => redraw.aside?.() }, "↳ Chat partagé");
 const queueBtn = el("button", { type: "button", class: "btn small queue-btn", title: "Envoyer automatiquement à la fin du tour", hidden: true, onclick: () => send() }, "File");
 const claudeBar = el("p", { class: "claude-bar", role: "status", hidden: true });
 export const composer = el("footer", { class: "composer" }, jump, el("div", { class: "column" }, claudeBar, statusLine, queuedBar, waiting,
@@ -103,7 +103,7 @@ export function drawComposer() {
     }
     if (!state.busy) action.firstChild.disabled = !can;
     queueBtn.hidden = !(state.busy && s.ready && hasContent);
-    asideBtn.hidden = !state.busy;
+    asideBtn.hidden = !(state.multislot || state.busy);
     more.classList.toggle("off", !s.sees);
     more.title = s.sees ? "Add a picture (or paste one, or drop it on the window)" : "This model does not see pictures";
     asks.checked = !state.allow;

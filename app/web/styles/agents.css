@@ -218,6 +218,49 @@
 }
 .aside-foot[hidden] { display: none; }
 
+/* Editable quoted snippet in unified Chat partagé */
+.aside-quote-row { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; }
+.aside-quote-edit-btn { appearance: none; border: none; background: transparent; color: var(--muted); cursor: pointer; font-size: 13px; padding: 0 3px; line-height: 1; }
+.aside-quote-edit-btn:hover, .aside-quote-edit-btn.active { color: var(--accent); }
+.aside-quote-editor { width: 100%; resize: vertical; margin-top: 6px; padding: 6px 8px; border-radius: var(--r-control); border: 1px solid var(--accent); background: var(--well); color: var(--text); font: inherit; font-size: var(--tiny); }
+.aside-quote-editor[hidden] { display: none; }
+
+/* Always-visible background jobs & dev servers strip */
+.bg-strip { display: flex; flex: none; flex-wrap: wrap; align-items: center; gap: 6px 8px; min-height: 30px; padding: 4px 12px; background: var(--bar); border-bottom: 1px solid var(--line); font-size: var(--tiny); color: var(--second); }
+.bg-strip[hidden] { display: none; }
+.bg-label { flex: none; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; font-size: 10px; }
+.bg-pills { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: 1 1 auto; min-width: 0; }
+.bg-pill { display: inline-flex; align-items: center; gap: 6px; max-width: 100%; padding: 2px 4px 2px 8px; border-radius: var(--r-chip); background: var(--chip); border: 1px solid var(--line); color: var(--text); }
+.bg-dot { width: 7px; height: 7px; border-radius: 999px; background: var(--good); flex: none; }
+.bg-pill.kind-dev .bg-dot { background: var(--cool); }
+.bg-text { min-width: 0; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.bg-stop { appearance: none; border: 1px solid var(--bad); border-radius: var(--r-chip); background: transparent; color: var(--bad); padding: 1px 7px; font-size: 11px; cursor: pointer; }
+.bg-stop:hover { background: var(--bad); color: #fff; }
+
+/* Turn footer Fork button + Fork selection modal */
+.msg-fork { appearance: none; border: none; background: transparent; color: var(--faint); font-size: var(--tiny); cursor: pointer; padding: 0 4px; margin-left: 4px; }
+.msg-fork:hover { color: var(--text); }
+.fork-overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.52); display: flex; align-items: center; justify-content: center; z-index: 60; padding: 16px; }
+.fork-overlay[hidden] { display: none; }
+.fork-panel { width: min(560px, 100%); max-height: calc(100vh - 48px); display: flex; flex-direction: column; gap: 10px; padding: 14px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); }
+.fork-head { display: flex; align-items: center; gap: 8px; }
+.fork-count { margin-left: auto; font-size: var(--tiny); color: var(--muted); }
+.fork-hint { margin: 0; font-size: var(--tiny); color: var(--muted); }
+.fork-list { flex: 1 1 auto; min-height: 120px; max-height: 55vh; overflow: auto; display: flex; flex-direction: column; gap: 6px; padding-right: 2px; }
+.fork-turn { border: 1px solid var(--line); border-radius: var(--r-control); padding: 7px 9px; background: var(--well); opacity: 0.65; }
+.fork-turn.on { opacity: 1; border-color: var(--accent); }
+.fork-user { display: flex; align-items: center; gap: 7px; cursor: pointer; font-size: var(--small); }
+.fork-turn-num { color: var(--muted); font-size: var(--tiny); flex: none; }
+.fork-user-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fork-replies { display: flex; flex-direction: column; gap: 4px; margin: 6px 0 0 22px; }
+.fork-reply { display: flex; align-items: center; gap: 6px; cursor: pointer; font-size: var(--tiny); color: var(--second); }
+.fork-reply-tag { padding: 0 5px; border-radius: var(--r-chip); background: var(--chip); color: var(--muted); flex: none; }
+.fork-reply-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fork-err { margin: 0; color: var(--bad); font-size: var(--tiny); }
+.fork-err[hidden] { display: none; }
+.fork-foot { display: flex; align-items: center; gap: 8px; }
+.fork-spacer { flex: 1 1 auto; }
+
 /* Structured sub-agent card inside Agent tool rows (separate output + collapsible Thinking). */
 .sub-card {
     display: flex;

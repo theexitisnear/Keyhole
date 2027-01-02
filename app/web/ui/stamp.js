@@ -21,9 +21,9 @@ const speed = (written, wrote) => {
 };
 
 /** The line under a turn's last item: `03:12 · 12.4 s · 1,930 tokens · 180 tok/s`, from the turn's end as the host kept it,
- *  and `copy`, the button that copies the turn's replies, where they wrote anything. */
-export function ended({ at, took, written, wrote }, copy) {
+ *  and optional action buttons (`copy`, `fork`). */
+export function ended({ at, took, written, wrote }, ...actions) {
     const how = [took != null && seconds(took), written > 0 && `${number(written)} tokens`, speed(written, wrote)].filter(Boolean);
     const said = written ? `; ${number(written)} tokens written${wrote ? ` in ${seconds(wrote)}` : ""}` : "";
-    return el("div", { class: "turn-end" }, stamp(at, said), how.map(part => [el("span", { class: "dot", "aria-hidden": "true" }, "·"), el("span", {}, part)]), copy);
+    return el("div", { class: "turn-end" }, stamp(at, said), how.map(part => [el("span", { class: "dot", "aria-hidden": "true" }, "·"), el("span", {}, part)]), actions);
 }

@@ -1,61 +1,61 @@
-// Ephemeral "Question annexe" & multi-turn "Scindé" drawer (Ctrl+K / Esc) + contextual selection popover:
-// highlight text in the conversation to pop up `↳ Annexe` (quick one-shot CoW fork) or `⑂ Scinder`
-// (persistent multi-turn forked thread beside the chat) without interrupting the main agent.
+// Unified "Chat partagé" mini-drawer (Ctrl+K / Esc) + contextual selection popover:
+// shares the main conversation's KV cache via O(1) CoW fork (`X-Keyhole-Aside: 1`, `X-Keyhole-Fork: live`),
+// supports multi-turn follow-ups, and accepts an optional quoted excerpt (automatically pasted when
+// highlighting text in the main chat, with an inline edit button to refine it before sending).
 import { el, fill } from "./dom.js";
 
 /**
- * Builds the optional X-Keyhole-* request headers for a side question or split thread.
+ * Builds the optional X-Keyhole-* request headers for the shared mini-chat.
  * Standard OpenAI/Anthropic SDKs remain 100% compatible.
  */
-export function sideHeaders({ mode = "live", maxCtx = 8192 } = {}) {
-    const isClean = mode === "clean";
+export function sideHeaders({ maxCtx = 8192 } = {}) {
     return {
-        ...(isClean ? {} : { "X-Keyhole-Parent": "active" }),
-        "X-Keyhole-Fork": isClean ? "clean" : "live",
-        "X-Keyhole-Ephemeral": mode === "split" ? "0" : "1",
+        "X-Keyhole-Parent": "active",
+        "X-Keyhole-Fork": "live",
+        "X-Keyhole-Aside": "1",
+        "X-Keyhole-Ephemeral": "1",
         "X-Keyhole-Max-Ctx": String(maxCtx),
         "X-Keyhole-Priority": "low",
     };
 }
 
 /**
- * Creates a self-contained side-question & split-thread drawer controller plus selection popover.
+ * Creates the unified shared-context mini-chat controller + selection popover.
  * Callbacks: `{ onAsk(text, headers, history), onInject(text), onSummarize(slotId, history), onClose(slotId), getParentPos() }`.
  */
 export function createAsideDrawer(callbacks = {}) {
-    let mode = "live"; // "live" | "split" | "clean"
     let slotId = null;
     let lastReply = "";
     let quote = "";
+    let editingQuote = false;
     let thread = []; // [{ role: "user" | "assistant", text }]
 
-    const ctxLive = el("button", { type: "button", class: "aside-mode active", onclick: () => setMode("live") }, "Annexe");
-    const ctxSplit = el("button", { type: "button", class: "aside-mode", onclick: () => setMode("split") }, "Scindé");
-    const ctxClean = el("button", { type: "button", class: "aside-mode", onclick: () => setMode("clean") }, "Vierge");
+    const title = el("span", { class: "aside-title" }, "Chat partagé");
     const forkBadge = el("span", { class: "aside-badge num" });
-    const closeTop = el("button", { type: "button", class: "aside-close", "aria-label": "Fermer la question annexe", onclick: () => close() }, "×");
-    const head = el("header", { class: "aside-head" }, ctxLive, ctxSplit, ctxClean, forkBadge, closeTop);
+    const clearBtn = el("button", { type: "button", class: "aside-mode", hidden: true, onclick: () => { thread = []; lastReply = ""; renderThread(); clearBtn.hidden = true; foot.hidden = true; updateBadge(); } }, "Effacer");
+    const closeTop = el("button", { type: "button", class: "aside-close", "aria-label": "Fermer le chat partagé", onclick: () => close() }, "×");
+    const head = el("header", { class: "aside-head" }, title, forkBadge, clearBtn, closeTop);
 
     const quoteText = el("span", { class: "aside-quote-text" });
-    const quoteBox = el("div", { class: "aside-quote", hidden: true },
-        quoteText,
-        el("button", { type: "button", class: "aside-quote-rm", "aria-label": "Retirer l'extrait", onclick: () => setQuote("") }, "×"));
+    const quoteEditBtn = el("button", { type: "button", class: "aside-quote-edit-btn", title: "Modifier l'extrait collé", "aria-label": "Modifier l'extrait", onclick: () => toggleEditQuote() }, "✎");
+    const quoteRmBtn = el("button", { type: "button", class: "aside-quote-rm", "aria-label": "Retirer l'extrait", onclick: () => setQuote("") }, "×");
+    const quoteRow = el("div", { class: "aside-quote-row" }, quoteText, quoteEditBtn, quoteRmBtn);
+    const quoteEditor = el("textarea", { class: "aside-quote-editor", rows: 3, hidden: true, oninput: () => { quote = quoteEditor.value; renderQuotePreview(); } });
+    const quoteBox = el("div", { class: "aside-quote", hidden: true }, quoteRow, quoteEditor);
 
     const answer = el("div", { class: "aside-answer", role: "log", "aria-live": "polite" });
-    const input = el("textarea", { class: "aside-input", rows: 2, placeholder: "Poser une question annexe sans interrompre l'agent principal…" });
+    const input = el("textarea", { class: "aside-input", rows: 2, placeholder: "Poser une question sur le contexte partagé…" });
     const sendBtn = el("button", { type: "button", class: "aside-send", onclick: () => submit() }, "Envoyer");
 
-    const clearBtn = el("button", { type: "button", class: "aside-act", hidden: true, onclick: () => { thread = []; lastReply = ""; renderThread(); foot.hidden = true; } }, "Effacer");
     const injectBtn = el("button", { type: "button", class: "aside-act", onclick: () => lastReply && callbacks.onInject?.(lastReply) }, "Injecter au fil principal");
     const sumBtn = el("button", { type: "button", class: "aside-act", onclick: () => callbacks.onSummarize?.(slotId, thread) }, "Résumer (3 lignes)");
-    const foot = el("footer", { class: "aside-foot", hidden: true }, clearBtn, sumBtn, injectBtn);
+    const foot = el("footer", { class: "aside-foot", hidden: true }, sumBtn, injectBtn);
 
-    const root = el("aside", { class: "aside-drawer", role: "complementary", "aria-label": "Question annexe", hidden: true }, head, quoteBox, answer, el("div", { class: "aside-compose" }, input, sendBtn), foot);
+    const root = el("aside", { class: "aside-drawer is-split", role: "complementary", "aria-label": "Chat partagé", hidden: true }, head, quoteBox, answer, el("div", { class: "aside-compose" }, input, sendBtn), foot);
 
     // Floating contextual popover shown near the cursor when text is selected inside `.log`.
-    const popAnnexe = el("button", { type: "button", class: "sel-pop-btn", onmousedown: e => e.preventDefault(), onclick: () => openFromSelection("live") }, "↳ Annexe");
-    const popSplit = el("button", { type: "button", class: "sel-pop-btn", onmousedown: e => e.preventDefault(), onclick: () => openFromSelection("split") }, "⑂ Scinder");
-    const popover = el("div", { class: "sel-pop", role: "toolbar", "aria-label": "Actions sur la sélection", hidden: true }, popAnnexe, popSplit);
+    const popShare = el("button", { type: "button", class: "sel-pop-btn", onmousedown: e => e.preventDefault(), onclick: () => openFromSelection() }, "↳ Chat partagé");
+    const popover = el("div", { class: "sel-pop", role: "toolbar", "aria-label": "Actions sur la sélection", hidden: true }, popShare);
     let selectedText = "";
 
     function fmtK(n) {
@@ -65,26 +65,31 @@ export function createAsideDrawer(callbacks = {}) {
     function updateBadge(extra = "") {
         if (extra) { forkBadge.textContent = extra; return; }
         const pos = callbacks.getParentPos?.() ?? 0;
-        forkBadge.textContent = mode === "clean" ? "vierge" : `fork @ ${fmtK(pos)}`;
+        forkBadge.textContent = pos > 0 ? `CoW @ ${fmtK(pos)}` : "partagé";
+    }
+
+    function renderQuotePreview() {
+        const clean = quote.replace(/\s+/g, " ").trim();
+        quoteText.textContent = clean ? `« ${clean.slice(0, 160)}${clean.length > 160 ? "…" : ""} »` : "";
+    }
+
+    function toggleEditQuote(force) {
+        editingQuote = force !== undefined ? force : !editingQuote;
+        quoteEditor.hidden = !editingQuote;
+        quoteEditBtn.classList.toggle("active", editingQuote);
+        if (editingQuote) {
+            quoteEditor.value = quote;
+            quoteEditor.focus();
+        }
     }
 
     function setQuote(text) {
-        quote = String(text ?? "").trim().slice(0, 1200);
+        quote = String(text ?? "").trim().slice(0, 2400);
+        editingQuote = false;
+        quoteEditor.hidden = true;
+        quoteEditBtn.classList.remove("active");
         quoteBox.hidden = !quote;
-        quoteText.textContent = quote ? `« ${quote.replace(/\s+/g, " ").slice(0, 180)}${quote.length > 180 ? "…" : ""} »` : "";
-    }
-
-    function setMode(next) {
-        mode = next;
-        ctxLive.classList.toggle("active", mode === "live");
-        ctxSplit.classList.toggle("active", mode === "split");
-        ctxClean.classList.toggle("active", mode === "clean");
-        root.classList.toggle("is-split", mode === "split");
-        clearBtn.hidden = mode !== "split" || !thread.length;
-        input.placeholder = mode === "split"
-            ? "Continuer ce fil scindé (contexte partagé CoW)…"
-            : "Poser une question annexe sans interrompre l'agent principal…";
-        updateBadge();
+        renderQuotePreview();
     }
 
     function renderThread() {
@@ -97,19 +102,18 @@ export function createAsideDrawer(callbacks = {}) {
     }
 
     function open(opts = {}) {
-        if (opts.mode) setMode(opts.mode);
-        else updateBadge();
+        updateBadge();
         if (opts.quote !== undefined) setQuote(opts.quote);
         root.hidden = false;
         popover.hidden = true;
         input.focus();
     }
 
-    function openFromSelection(targetMode) {
+    function openFromSelection() {
         const q = selectedText;
         popover.hidden = true;
         window.getSelection?.()?.removeAllRanges?.();
-        open({ mode: targetMode, quote: q });
+        open({ quote: q });
     }
 
     function close() {
@@ -122,23 +126,24 @@ export function createAsideDrawer(callbacks = {}) {
 
     function submit() {
         const raw = input.value.trim();
-        if (!raw) return;
-        const text = quote ? `À propos de cet extrait :\n> ${quote.replace(/\n/g, "\n> ")}\n\n${raw}` : raw;
-        const prior = mode === "split" ? thread.slice() : [];
+        const q = (editingQuote ? quoteEditor.value : quote).trim();
+        if (!raw && !q) return;
+        const userText = q && raw
+            ? `À propos de cet extrait :\n> ${q.replace(/\n/g, "\n> ")}\n\n${raw}`
+            : q
+                ? `Explique cet extrait :\n> ${q.replace(/\n/g, "\n> ")}`
+                : raw;
+        const displayUser = raw || `« ${q.replace(/\s+/g, " ").slice(0, 120)}${q.length > 120 ? "…" : ""} »`;
+        const prior = thread.slice();
         lastReply = "";
         foot.hidden = true;
-        if (mode === "split") {
-            thread.push({ role: "user", text: raw });
-            thread.push({ role: "assistant", text: "…" });
-            renderThread();
-            clearBtn.hidden = false;
-        } else {
-            thread = [];
-            answer.textContent = "…";
-        }
-        callbacks.onAsk?.(text, sideHeaders({ mode }), prior);
+        thread.push({ role: "user", text: displayUser });
+        thread.push({ role: "assistant", text: "…" });
+        renderThread();
+        clearBtn.hidden = false;
+        callbacks.onAsk?.(userText, sideHeaders(), prior);
         input.value = "";
-        if (quote) setQuote("");
+        if (q) setQuote("");
     }
 
     input.addEventListener("keydown", (ev) => {
@@ -164,14 +169,13 @@ export function createAsideDrawer(callbacks = {}) {
                 if (rect.width === 0 && rect.height === 0) return hide();
                 selectedText = text;
                 popover.hidden = false;
-                const popW = popover.offsetWidth || 160;
+                const popW = popover.offsetWidth || 130;
                 const left = Math.max(8, Math.min(window.innerWidth - popW - 8, rect.left + rect.width / 2 - popW / 2));
                 const top = Math.max(8, rect.top > 46 ? rect.top - 36 : rect.bottom + 8);
                 popover.style.left = `${Math.round(left)}px`;
                 popover.style.top = `${Math.round(top)}px`;
             });
         });
-        // Hide on manual wheel scroll or outside click (not auto-follow scroll while streaming).
         container.addEventListener("wheel", hide, { passive: true });
         document.addEventListener("mousedown", (ev) => {
             if (!popover.hidden && !popover.contains(ev.target)) hide();
@@ -188,13 +192,14 @@ export function createAsideDrawer(callbacks = {}) {
             slotId = id;
         },
         setMeta(info) {
-            if (info?.cachedTokens > 0) updateBadge(`CoW · ${fmtK(info.cachedTokens)} tok`);
-            else if (info?.forked) updateBadge("fork live");
+            if (info?.fallbackTail) updateBadge("contexte récent");
+            else if (info?.cachedTokens > 0) updateBadge(`CoW · ${fmtK(info.cachedTokens)} tok`);
+            else if (info?.forked) updateBadge("CoW live");
             else updateBadge();
         },
         setReply(text, done = false) {
             lastReply = text;
-            if (mode === "split" && thread.length) {
+            if (thread.length) {
                 const tail = thread.at(-1);
                 if (tail.role === "assistant") tail.text = text;
                 else thread.push({ role: "assistant", text });

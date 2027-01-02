@@ -48,7 +48,7 @@ export function devScript(root, rel) {
 
 /** The dev servers of the host's state `h` (start.mjs) that the person started: `start` for a page's package (once: a
  *  second start of the same folder gives the first), `stop` by its port, and `list` of those that run. */
-export function devServers(h) {
+export function devServers(h, onChange) {
     const running = new Map(); // the package's folder (whole, as Windows compares names) -> { dir, command, port, pid, child, output, ready }
     const key = dir => (WINDOWS ? dir.toLowerCase() : dir);
 
@@ -78,12 +78,13 @@ export function devServers(h) {
             const take = chunk => {
                 it.output = (it.output + String(chunk).replace(ANSI, "")).slice(-KEEP);
                 const m = !it.port && ADDRESS.exec(it.output);
-                if (m) { it.port = +m[1]; clearTimeout(timer); resolve({ port: it.port, url: `http://localhost:${it.port}/`, pid: it.pid, command: s.command, dir: s.dir }); }
+                if (m) { it.port = +m[1]; clearTimeout(timer); onChange?.(); resolve({ port: it.port, url: `http://localhost:${it.port}/`, pid: it.pid, command: s.command, dir: s.dir }); }
             };
             for (const pipe of [child.stdout, child.stderr]) pipe.setEncoding("utf8").on("data", take);
-            child.on("error", e => { running.delete(key(dir)); failed(`\`${s.command}\` could not start: ${e.message}`); });
+            child.on("error", e => { running.delete(key(dir)); onChange?.(); failed(`\`${s.command}\` could not start: ${e.message}`); });
             child.on("exit", code => {
                 running.delete(key(dir));
+                onChange?.();
                 if (!it.port) failed(`\`${s.command}\` ended (status ${code}) before it wrote its address`);
             });
         });
@@ -94,6 +95,7 @@ export function devServers(h) {
     /** Ends a server with all it started; resolves once that is done. */
     function stopIt(it) {
         running.delete(key(path.join(h.root, it.dir)));
+        onChange?.();
         if (it.child.exitCode !== null || it.child.signalCode !== null) return Promise.resolve();
         return it.kill();
     }
@@ -106,7 +108,7 @@ export function devServers(h) {
             if (!it) throw fail(404, "no dev server started here runs at that port");
             return stopIt(it);
         },
-        list: () => [...running.values()].filter(r => r.port).map(r => ({ port: r.port, pid: r.pid, dir: r.dir, command: r.command })),
+        list: () => [...running.values()].filter(r => r.port).map(r => ({ port: r.port, pid: r.pid, dir: r.dir, command: r.command, since: r.since })),
         /** The app's quit: every server ends; resolves once they are ended. */
         end: () => Promise.all([...running.values()].map(stopIt)),
     };

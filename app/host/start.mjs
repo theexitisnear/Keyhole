@@ -69,7 +69,7 @@ export async function start(opts) {
         pages: new Set(),
         env: { bash: opts.bash, ports: allowed.ports, sees: false, signal: null, ceiling: ceiling(root), job: opts.job === undefined ? toolJob() : opts.job,
             listening: opts.listening === undefined ? listening(allowed.ports) : opts.listening },
-        chat: initialChat, chats: kept(opts.chats), runs, ready: false, shown: "", shownBusy: "[]", shownAsking: "[]",
+        chat: initialChat, chats: kept(opts.chats), runs, ready: false, shown: "", shownBusy: "[]", shownAsking: "[]", shownBg: "[]",
         queue: new Map(), slotsMeta: { ctx: 0, main_max_ctx: 0, sub_max_ctx: 0, n_slots: 0, sub_slots: 0, aside_slots: 0 },
         leaving: null, mcp: null, app: null, next: null, // next: the new version's Keyhole.exe, started as this app quits (an update's restart)
         unclaimed: !!opts.window, // without a window the token goes to whoever started the host, on its standard output
@@ -194,16 +194,22 @@ export async function start(opts) {
         h.chat.skills = [...new Set([...(h.chat.skills ?? []), skill.name])];
         return sent(skill, "model");
     };
-    h.dev = devServers(h); // the dev servers the person starts from the preview pane (dev-server.mjs)
+    h.dev = devServers(h, () => h.emitBg?.()); // the dev servers the person starts from the preview pane (dev-server.mjs)
     const whenEnded = new Promise(resolve => (ended = resolve));
     const tell = pageEvents(h), chats = chatFiles(h, tell), mcp = mcpLink(h, tell), link = engineLink(h);
     h.emitMultislot = () => tell.emit({ type: "multislot", multislot: h.multislot() });
+    h.bgList = () => [
+        ...(h.jobs?.list?.() ?? []),
+        ...(h.dev?.list?.() ?? []).map(s => ({ kind: "dev", id: String(s.port), port: s.port, label: `${s.command} (:${s.port})`, since: s.since })),
+    ];
+    h.emitBg = () => tell.bg();
     // What the engine's log says goes into the conversation whose turn it is too (chat-log.mjs), where there is a log.
     // The same incremental poll feeds app.mjs's tail and load so the log file is read once instead of twice.
     const keep = opts.log ? chatLog(h, chats) : null, readLog = () => reader(opts.log, opts.effort, text => { keep?.take(text); h.app?.onLog?.(text, h.status?.view().load ?? null); });
     h.status = readLog();
     // Background commands (jobs.mjs): each one's row on the page and in its conversation follows how it stands.
     h.jobs = jobs({ folder: path.join(path.dirname(opts.chats), "jobs"), update(job, view) {
+        tell.bg();
         const rt = runs.get(job.chat);
         if (rt) {
             const n = rt.chat.items.findIndex(item => item.id === job.call);

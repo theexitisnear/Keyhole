@@ -102,10 +102,47 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
             begin(chat);
             return {};
         },
-        // A background job's Stop, from its row (jobs.mjs): the model is told with the next step or message.
+        // A background job's Stop, from its row or the always-visible background strip (jobs.mjs).
         "POST /api/jobs/stop": async b => {
-            try { await h.jobs.stop(Math.trunc(Number(b.n)), { chat: h.chat.id, by: "user" }); } catch (e) { throw fail(400, e.message); }
+            try { await h.jobs.stop(Math.trunc(Number(b.n)), { chat: String(b.chat || h.chat.id), by: "user" }); } catch (e) { throw fail(400, e.message); }
             return {};
+        },
+        // Fork the conversation from selected items (all turns up to clicked turn by default, individual agent replies toggleable).
+        "POST /api/fork": b => {
+            canSwitch();
+            const fromId = String(b.fromId || h.chat.id);
+            const src = h.rtOf?.(fromId)?.chat ?? (fromId === h.chat.id ? h.chat : chats.load(fromId));
+            const keep = new Set((Array.isArray(b.keepItems) ? b.keepItems : []).map(x => Math.trunc(Number(x))).filter(i => i >= 0 && i < src.items.length));
+            if (!keep.size) throw fail(400, "select at least one turn to fork");
+            const keptItems = src.items.filter((_, i) => keep.has(i)).map(it => {
+                const { end, ...rest } = it;
+                return structuredClone(rest);
+            });
+            // Rebuild strictly alternating user/assistant messages from kept user prompts and kept assistant text replies.
+            const rebuilt = [];
+            const pushMsg = (role, content) => {
+                if (!content.length) return;
+                if (rebuilt.at(-1)?.role === role) rebuilt.at(-1).content.push(...content);
+                else rebuilt.push({ role, content });
+            };
+            for (const it of keptItems) {
+                if (it.t === "user") {
+                    const blocks = [];
+                    for (const pic of it.pictures ?? []) blocks.push({ type: "image", source: { type: "base64", ...pic } });
+                    if (it.text?.trim()) blocks.push({ type: "text", text: it.text });
+                    pushMsg("user", blocks);
+                } else if (it.t === "text" && it.text?.trim()) {
+                    if (rebuilt.length) pushMsg("assistant", [{ type: "text", text: it.text }]);
+                }
+            }
+            if (!rebuilt.length) throw fail(400, "no message content in selected turns");
+            const child = fresh(h.root);
+            child.title = `${(src.title || "Chat").replace(/ \(fork\)$/, "")} (fork)`.slice(0, 64);
+            child.items = keptItems;
+            child.messages = rebuilt;
+            chats.save(false, child);
+            begin(child);
+            return { id: child.id };
         },
         "POST /api/delete": b => {
             if (h.rtOf?.(b.id)?.busy) throw fail(409, "a reply is being written in this conversation: stop it first");
@@ -148,7 +185,7 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
             if (!h.ready || !h.engine?.origin) throw fail(409, "the engine is not running");
             const text = String(b.text ?? "").trim();
             if (!text) throw fail(400, "empty side question");
-            const reqHeaders = { "content-type": "application/json", "X-Keyhole-Aside": "1" };
+            const reqHeaders = { "content-type": "application/json", "X-Keyhole-Aside": "1", "X-Keyhole-Fork": "live", "X-Keyhole-Parent": "active" };
             for (const [k, v] of Object.entries(b.headers ?? {})) {
                 if (k.toLowerCase().startsWith("x-keyhole-")) reqHeaders[k] = String(v);
             }
@@ -156,11 +193,11 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
             const askCtx = Number(reqHeaders["X-Keyhole-Max-Ctx"]) || maxCap;
             reqHeaders["X-Keyhole-Max-Ctx"] = String(Math.max(1024, Math.min(maxCap, askCtx) & ~3));
             const history = Array.isArray(b.history) ? b.history.slice(-12).filter(m => (m?.role === "user" || m?.role === "assistant") && typeof m.text === "string" && m.text.trim()) : [];
-            const wantLive = String(reqHeaders["X-Keyhole-Fork"] ?? "").toLowerCase() === "live";
-            // Live fork: send through /v1/messages with the exact parent `system` + `tools` + `messages` prefix
-            // so `run_concurrent` matches `slot 0`'s KV cache bit-for-bit (instant O(1) CoW fork).
-            if (wantLive && h.link && h.chat.messages?.length) {
-                const extra = [...history.map(m => ({ role: m.role, content: [{ type: "text", text: m.text }] })), { role: "user", content: [{ type: "text", text: `[Question annexe — ne modifie pas le fil principal]\n${text}` }] }];
+            const deltaTurns = [...history.map(m => ({ role: m.role, text: m.text })), { role: "user", text: `[Chat partagé — ne modifie pas le fil principal]\n${text}` }];
+            // Live CoW fork: send through /v1/messages with parent messages + `keyhole_aside_delta` so the engine
+            // shares slot 0's KV cache bit-for-bit (even mid-generation or after a draft stop) without overflowing 8k.
+            if (h.link && h.chat.messages?.length) {
+                const extra = deltaTurns.map(m => ({ role: m.role, content: [{ type: "text", text: m.text }] }));
                 const msgs = h.chat.messages.slice();
                 for (const m of extra) {
                     if (msgs.at(-1)?.role === m.role) {
@@ -172,32 +209,49 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
                 const r = await fetch(`${h.engine.origin}/v1/messages`, {
                     method: "POST",
                     headers: reqHeaders,
-                    body: JSON.stringify({ ...base, messages: msgs, max_tokens: 1024 }),
+                    body: JSON.stringify({ ...base, messages: msgs, keyhole_aside_delta: deltaTurns, max_tokens: 1024 }),
                 });
-                if (!r.ok) throw fail(r.status, await r.text().catch(() => "side question failed"));
-                const data = await r.json();
-                const replyText = (Array.isArray(data?.content) ? data.content : []).filter(c => c?.type === "text").map(c => c.text).join("\n").trim();
-                const thinkingText = (Array.isArray(data?.content) ? data.content : []).filter(c => c?.type === "thinking").map(c => c.thinking).join("\n").trim();
-                return {
-                    slotId: Number(r.headers.get("x-keyhole-slot-id") ?? 0) || null,
-                    reply: replyText || (thinkingText ? `(Réflexion uniquement)\n${thinkingText.slice(-1500)}` : ""),
-                    cachedTokens: Number(data?.usage?.cache_read_input_tokens ?? 0) || 0,
-                    forked: true,
-                };
+                if (r.ok) {
+                    const data = await r.json();
+                    const replyText = (Array.isArray(data?.content) ? data.content : []).filter(c => c?.type === "text").map(c => c.text).join("\n").trim();
+                    const thinkingText = (Array.isArray(data?.content) ? data.content : []).filter(c => c?.type === "thinking").map(c => c.thinking).join("\n").trim();
+                    return {
+                        slotId: Number(r.headers.get("x-keyhole-slot-id") ?? 0) || null,
+                        reply: replyText || (thinkingText ? `(Réflexion uniquement)\n${thinkingText.slice(-1500)}` : ""),
+                        cachedTokens: Number(data?.usage?.cache_read_input_tokens ?? 0) || 0,
+                        forked: true,
+                    };
+                }
+                if (r.status !== 409 && r.status !== 400) {
+                    throw fail(r.status, await r.text().catch(() => "shared chat failed"));
+                }
             }
-            const msgs = [...history.map(m => ({ role: m.role, content: m.text })), { role: "user", content: text }];
+            // Fallback when slot 0 holds no live KV prefix yet (e.g. fresh restart): send a compact tail window.
+            const tail = (h.chat.items ?? [])
+                .filter(it => (it.t === "user" || it.t === "text") && it.text?.trim())
+                .slice(-10)
+                .map(it => `${it.t === "user" ? "User" : "Assistant"}: ${it.text.trim().slice(0, 1400)}`)
+                .join("\n\n")
+                .slice(-10000);
+            const fallbackMsgs = [
+                ...(tail ? [{ role: "system", content: `Contexte récent de la conversation principale :\n${tail}` }] : []),
+                ...history.map(m => ({ role: m.role, content: m.text })),
+                { role: "user", content: text },
+            ];
+            const fbHeaders = { "content-type": "application/json", "X-Keyhole-Aside": "1", "X-Keyhole-Fork": "clean", "X-Keyhole-Ephemeral": "1", "X-Keyhole-Priority": "low", "X-Keyhole-Max-Ctx": reqHeaders["X-Keyhole-Max-Ctx"] };
             const r = await fetch(`${h.engine.origin}/v1/chat/completions`, {
                 method: "POST",
-                headers: reqHeaders,
-                body: JSON.stringify({ messages: msgs, stream: false, max_tokens: 1024 }),
+                headers: fbHeaders,
+                body: JSON.stringify({ messages: fallbackMsgs, stream: false, max_tokens: 1024 }),
             });
-            if (!r.ok) throw fail(r.status, await r.text().catch(() => "side question failed"));
+            if (!r.ok) throw fail(r.status, await r.text().catch(() => "shared chat failed"));
             const data = await r.json();
             return {
                 slotId: Number(r.headers.get("x-keyhole-slot-id") ?? 0) || null,
                 reply: data?.choices?.[0]?.message?.content ?? "",
                 cachedTokens: Number(data?.usage?.prompt_tokens_details?.cached_tokens ?? 0) || 0,
                 forked: false,
+                fallbackTail: !!tail,
             };
         },
     };
