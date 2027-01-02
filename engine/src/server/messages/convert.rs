@@ -129,14 +129,14 @@ pub(in crate::server) fn prompt(tok: &Tokenizer, format: Format, body: &Json, ow
 /// The blocks of a streamed reply as its pieces come: a piece of another kind than the open block's
 /// closes that block and opens one of its own kind, and a call always opens its own.
 #[derive(Default)]
-pub(super) struct Blocks {
+pub(in crate::server) struct Blocks {
     open: Option<&'static str>, // the type of the open block
     opened: usize,              // blocks opened so far: the open one is the last
 }
 
 impl Blocks {
     /// The events that carry `piece`; `id` names the call it begins, if it begins one.
-    pub(super) fn push(&mut self, piece: &Event, id: &str) -> Vec<Json> {
+    pub(in crate::server) fn push(&mut self, piece: &Event, id: &str) -> Vec<Json> {
         let (kind, start, delta) = match piece {
             Event::Reasoning(t) => ("thinking", object([("type", "thinking".into()), ("thinking", "".into()), ("signature", "".into())]), object([("type", "thinking_delta".into()), ("thinking", t.as_str().into())])),
             Event::Content(t) => ("text", object([("type", "text".into()), ("text", "".into())]), object([("type", "text_delta".into()), ("text", t.as_str().into())])),
@@ -160,7 +160,7 @@ impl Blocks {
     }
 
     /// The events that close the open block, if one is: a thinking block's signature, then its end.
-    pub(super) fn close(&mut self) -> Vec<Json> {
+    pub(in crate::server) fn close(&mut self) -> Vec<Json> {
         let mut out = vec![];
         if self.open == Some("thinking") {
             out.push(self.delta(object([("type", "signature_delta".into()), ("signature", SIGNATURE.into())])));
@@ -174,7 +174,7 @@ impl Blocks {
 
 /// A reply's blocks, whole: its reasoning, its text, its calls (`start` and `served`, the number drawn at the engine's
 /// start and the request's, for the calls' ids: `call_id`).
-pub(super) fn content(answer: &Answer, start: u32, served: usize) -> Json {
+pub(in crate::server) fn content(answer: &Answer, start: u32, served: usize) -> Json {
     let mut blocks = vec![];
     if !answer.reasoning.is_empty() {
         blocks.push(object([("type", "thinking".into()), ("thinking", answer.reasoning.as_str().into()), ("signature", SIGNATURE.into())]));

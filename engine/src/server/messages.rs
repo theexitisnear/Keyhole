@@ -46,8 +46,7 @@
 //! and one that leaves less room than `max_tokens` asks for ("input length and `max_tokens` exceed
 //! context limit: X + Y > Z ..."), on which it asks for less or compacts (`fits`).
 
-pub(super) use convert::prompt;
-use convert::{content, Blocks};
+pub(super) use convert::{content, prompt, Blocks};
 use super::generate::Reply;
 use super::http::{gone, Outbox, PING};
 use super::repeats::own;

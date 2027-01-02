@@ -477,34 +477,26 @@ struct LiveSlot {
     stream: bool,
     sock: std::net::TcpStream,
     req_id: String,
+    served_n: usize,
     created: usize,
     hints: KeyholeHints,
     parent_id: Option<u64>,
     cow_tokens: usize,
+    kept_tokens: usize,
     cap: usize,
     prompt: Vec<u32>,
+    history: Vec<u32>,
     pending_pp: Vec<u32>,
     last_token: Option<u32>,
     generated: usize,
     max_tokens: usize,
-    utf8_buf: Vec<u8>,
-    full_text: String,
+    reader: Box<dyn super::format::Reader>,
+    blocks: super::messages::Blocks,
+    answer: super::generate::Answer,
     prefilled: bool,
     arrived_at: Instant,
     started_tg: Option<Instant>,
-}
-
-fn write_valid_utf8(buf: &mut Vec<u8>) -> String {
-    let valid = match std::str::from_utf8(buf) {
-        Ok(_) => buf.len(),
-        Err(e) => e.valid_up_to(),
-    };
-    if valid == 0 {
-        return String::new();
-    }
-    let out = String::from_utf8_lossy(&buf[..valid]).into_owned();
-    buf.drain(..valid);
-    out
+    can_cache: bool,
 }
 
 fn write_sse_head(s: &mut std::net::TcpStream, slot_id: u64) -> std::io::Result<()> {
@@ -515,13 +507,62 @@ fn write_sse_head(s: &mut std::net::TcpStream, slot_id: u64) -> std::io::Result<
     )
 }
 
-fn write_sse_delta(ls: &mut LiveSlot, model_name: &str, text: &str) -> std::io::Result<()> {
+fn write_sse_event(
+    ls: &mut LiveSlot,
+    model_name: &str,
+    start: u32,
+    ev: &super::conversation::Event,
+) -> std::io::Result<()> {
+    use super::conversation::Event;
     use std::io::Write;
-    if text.is_empty() || !ls.stream {
+    match ev {
+        Event::Reasoning(t) => ls.answer.reasoning.push_str(t),
+        Event::Content(t) => ls.answer.content.push_str(t),
+        Event::Call(name) => ls.answer.calls.push(super::conversation::Call {
+            name: name.clone(),
+            arguments: String::new(),
+        }),
+        Event::Arguments(t) => {
+            if let Some(last) = ls.answer.calls.last_mut() {
+                last.arguments.push_str(t);
+            }
+        }
+    }
+    if !ls.stream {
         return Ok(());
     }
     match ls.api {
         super::Api::Chat => {
+            let delta = match ev {
+                Event::Reasoning(t) => object([("reasoning_content", t.as_str().into())]),
+                Event::Content(t) => object([("content", t.as_str().into())]),
+                Event::Call(name) => {
+                    let idx = ls.answer.calls.len().saturating_sub(1);
+                    let cid = super::call_id(ls.api, start, ls.served_n, idx);
+                    object([(
+                        "tool_calls",
+                        Json::Array(vec![object([
+                            ("index", idx.into()),
+                            ("id", cid.into()),
+                            ("type", "function".into()),
+                            (
+                                "function",
+                                object([("name", name.as_str().into()), ("arguments", "".into())]),
+                            ),
+                        ])]),
+                    )])
+                }
+                Event::Arguments(t) => {
+                    let idx = ls.answer.calls.len().saturating_sub(1);
+                    object([(
+                        "tool_calls",
+                        Json::Array(vec![object([
+                            ("index", idx.into()),
+                            ("function", object([("arguments", t.as_str().into())])),
+                        ])]),
+                    )])
+                }
+            };
             let chunk = object([
                 ("id", ls.req_id.as_str().into()),
                 ("object", "chat.completion.chunk".into()),
@@ -531,7 +572,7 @@ fn write_sse_delta(ls: &mut LiveSlot, model_name: &str, text: &str) -> std::io::
                     "choices",
                     Json::Array(vec![object([
                         ("index", 0usize.into()),
-                        ("delta", object([("content", text.into())])),
+                        ("delta", delta),
                         ("finish_reason", Json::Null),
                     ])]),
                 ),
@@ -539,27 +580,34 @@ fn write_sse_delta(ls: &mut LiveSlot, model_name: &str, text: &str) -> std::io::
             write!(ls.sock, "data: {chunk}\n\n")
         }
         super::Api::Messages => {
-            let ev = object([
-                ("type", "content_block_delta".into()),
-                ("index", 0usize.into()),
-                (
-                    "delta",
-                    object([("type", "text_delta".into()), ("text", text.into())]),
-                ),
-            ]);
-            write!(ls.sock, "event: content_block_delta\ndata: {ev}\n\n")
+            let idx = ls.answer.calls.len().saturating_sub(1);
+            let cid = super::call_id(ls.api, start, ls.served_n, idx);
+            for payload in ls.blocks.push(ev, &cid) {
+                let kind = match payload.get("type").and_then(|v| match v {
+                    Json::String(s) => Some(s.as_str()),
+                    _ => None,
+                }) {
+                    Some(k) => k,
+                    None => "content_block_delta",
+                };
+                write!(ls.sock, "event: {kind}\ndata: {payload}\n\n")?;
+            }
+            Ok(())
         }
     }
 }
 
-fn write_slot_finish(ls: &mut LiveSlot, model_name: &str, reason: &str) {
+fn write_slot_finish(ls: &mut LiveSlot, model_name: &str, start: u32, reason: &str) {
     use std::io::Write;
-    let rem = String::from_utf8_lossy(&ls.utf8_buf).into_owned();
-    ls.utf8_buf.clear();
-    if !rem.is_empty() {
-        ls.full_text.push_str(&rem);
-        let _ = write_sse_delta(ls, model_name, &rem);
+    let tail = ls.reader.rest();
+    for ev in &tail {
+        let _ = write_sse_event(ls, model_name, start, ev);
     }
+    let final_reason = if !ls.answer.calls.is_empty() && reason == "stop" {
+        "tool_calls"
+    } else {
+        reason
+    };
     if ls.stream {
         match ls.api {
             super::Api::Chat => {
@@ -573,76 +621,134 @@ fn write_slot_finish(ls: &mut LiveSlot, model_name: &str, reason: &str) {
                         Json::Array(vec![object([
                             ("index", 0usize.into()),
                             ("delta", object([])),
-                            ("finish_reason", reason.into()),
+                            ("finish_reason", final_reason.into()),
                         ])]),
                     ),
                 ]);
                 let _ = write!(ls.sock, "data: {chunk}\n\ndata: [DONE]\n\n");
             }
             super::Api::Messages => {
-                let stop_ev = object([("type", "content_block_stop".into()), ("index", 0usize.into())]);
+                for ev in ls.blocks.close() {
+                    let kind = match ev.get("type").and_then(|v| match v {
+                        Json::String(s) => Some(s.as_str()),
+                        _ => None,
+                    }) {
+                        Some(k) => k,
+                        None => "content_block_stop",
+                    };
+                    let _ = write!(ls.sock, "event: {kind}\ndata: {ev}\n\n");
+                }
+                let stop_reason = match final_reason {
+                    "length" => "max_tokens",
+                    "tool_calls" => "tool_use",
+                    _ => "end_turn",
+                };
                 let delta_ev = object([
                     ("type", "message_delta".into()),
                     (
                         "delta",
                         object([
-                            ("stop_reason", if reason == "length" { "max_tokens" } else { "end_turn" }.into()),
+                            ("stop_reason", stop_reason.into()),
                             ("stop_sequence", Json::Null),
                         ]),
                     ),
-                    ("usage", object([("output_tokens", ls.generated.into())])),
+                    (
+                        "usage",
+                        object([
+                            ("input_tokens", ls.prompt.len().into()),
+                            ("output_tokens", ls.generated.into()),
+                            ("cache_read_input_tokens", ls.kept_tokens.into()),
+                        ]),
+                    ),
                 ]);
                 let _ = write!(
                     ls.sock,
-                    "event: content_block_stop\ndata: {stop_ev}\n\nevent: message_delta\ndata: {delta_ev}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                    "event: message_delta\ndata: {delta_ev}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
                 );
             }
         }
     } else {
         let body = match ls.api {
-            super::Api::Chat => object([
-                ("id", ls.req_id.as_str().into()),
-                ("object", "chat.completion".into()),
-                ("created", ls.created.into()),
-                ("model", model_name.into()),
-                (
-                    "choices",
-                    Json::Array(vec![object([
-                        ("index", 0usize.into()),
-                        (
-                            "message",
-                            object([("role", "assistant".into()), ("content", ls.full_text.as_str().into())]),
-                        ),
-                        ("finish_reason", reason.into()),
-                    ])]),
-                ),
-                (
-                    "usage",
-                    object([
-                        ("prompt_tokens", ls.prompt.len().into()),
-                        ("completion_tokens", ls.generated.into()),
-                        ("total_tokens", (ls.prompt.len() + ls.generated).into()),
-                    ]),
-                ),
-            ]),
-            super::Api::Messages => object([
-                ("id", ls.req_id.as_str().into()),
-                ("type", "message".into()),
-                ("role", "assistant".into()),
-                ("model", model_name.into()),
-                (
-                    "content",
-                    Json::Array(vec![object([("type", "text".into()), ("text", ls.full_text.as_str().into())])]),
-                ),
-                ("stop_reason", if reason == "length" { "max_tokens" } else { "end_turn" }.into()),
-                (
-                    "usage",
-                    object([
-                        ("input_tokens", ls.prompt.len().into()),
-                        ("output_tokens", ls.generated.into()),
-                    ]),
-                ),
-            ]),
+            super::Api::Chat => {
+                let mut msg_fields = vec![
+                    ("role", Json::from("assistant")),
+                    ("content", ls.answer.content.as_str().into()),
+                ];
+                if !ls.answer.reasoning.is_empty() {
+                    msg_fields.push(("reasoning_content", ls.answer.reasoning.as_str().into()));
+                }
+                if !ls.answer.calls.is_empty() {
+                    let calls: Vec<Json> = ls
+                        .answer
+                        .calls
+                        .iter()
+                        .enumerate()
+                        .map(|(k, c)| {
+                            object([
+                                ("id", super::call_id(ls.api, start, ls.served_n, k).into()),
+                                ("type", "function".into()),
+                                (
+                                    "function",
+                                    object([
+                                        ("name", c.name.as_str().into()),
+                                        ("arguments", c.arguments.as_str().into()),
+                                    ]),
+                                ),
+                            ])
+                        })
+                        .collect();
+                    msg_fields.push(("tool_calls", Json::Array(calls)));
+                }
+                object([
+                    ("id", ls.req_id.as_str().into()),
+                    ("object", "chat.completion".into()),
+                    ("created", ls.created.into()),
+                    ("model", model_name.into()),
+                    (
+                        "choices",
+                        Json::Array(vec![object([
+                            ("index", 0usize.into()),
+                            ("message", Json::Object(msg_fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())),
+                            ("finish_reason", final_reason.into()),
+                        ])]),
+                    ),
+                    (
+                        "usage",
+                        object([
+                            ("prompt_tokens", ls.prompt.len().into()),
+                            ("completion_tokens", ls.generated.into()),
+                            ("total_tokens", (ls.prompt.len() + ls.generated).into()),
+                            (
+                                "prompt_tokens_details",
+                                object([("cached_tokens", ls.kept_tokens.into())]),
+                            ),
+                        ]),
+                    ),
+                ])
+            }
+            super::Api::Messages => {
+                let stop_reason = match final_reason {
+                    "length" => "max_tokens",
+                    "tool_calls" => "tool_use",
+                    _ => "end_turn",
+                };
+                object([
+                    ("id", ls.req_id.as_str().into()),
+                    ("type", "message".into()),
+                    ("role", "assistant".into()),
+                    ("model", model_name.into()),
+                    ("content", super::messages::content(&ls.answer, start, ls.served_n)),
+                    ("stop_reason", stop_reason.into()),
+                    (
+                        "usage",
+                        object([
+                            ("input_tokens", ls.prompt.len().into()),
+                            ("output_tokens", ls.generated.into()),
+                            ("cache_read_input_tokens", ls.kept_tokens.into()),
+                        ]),
+                    ),
+                ])
+            }
         };
         let extra = format!("X-Keyhole-Slot-Id: {}\r\n", ls.id);
         let _ = super::http::reply_with(&ls.sock, 200, &extra, &body.to_string(), false);
@@ -652,13 +758,15 @@ fn write_slot_finish(ls: &mut LiveSlot, model_name: &str, reason: &str) {
 impl super::Server {
     /// Continuous multi-slot HTTP/SSE loop enabled when `KEYHOLE_AGENTS >= 2` on a model that
     /// reports `supports_multislot() == true` (currently `qwen4`). Keeps `GET /v1/slots`,
-    /// `POST /v1/slots/{id}/cancel`, `POST /v1/slots/{id}/park`, `X-Keyhole-*` hints, and
-    /// per-slot disconnect isolation live across concurrent clients.
+    /// `POST /v1/slots/{id}/cancel`, `POST /v1/slots/{id}/park`, `X-Keyhole-*` hints, per-slot
+    /// exact prefix caching, full `Format::reader` SSE (`thinking_delta` / `text_delta` /
+    /// `tool_use`), and per-slot disconnect isolation live across concurrent clients.
     pub(super) fn run_concurrent(&mut self, door: super::door::Door) -> std::io::Result<()> {
         let n_slots = self.m.multislot_slots();
         let ctx = self.m.ctx();
         let slot_cap = (ctx / n_slots.max(1)) & !3;
         let mut free_slots: Vec<usize> = (0..n_slots).rev().collect();
+        let mut slot_cache: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
         let mut active: Vec<LiveSlot> = Vec::with_capacity(n_slots);
         let mut next_id: u64 = 1;
         let mut last_snap = Instant::now();
@@ -707,15 +815,23 @@ impl super::Server {
             });
         };
 
+        let release_slot = |free_slots: &mut Vec<usize>, slot_cache: &mut [Vec<u32>], ls: LiveSlot, keep_cache: bool| {
+            if keep_cache && ls.can_cache && !ls.hints.ephemeral && ls.parent_id.is_none() {
+                slot_cache[ls.slot] = ls.history;
+            } else {
+                slot_cache[ls.slot].clear();
+            }
+            free_slots.push(ls.slot);
+        };
+
         eprintln!("  multi-agent concurrent loop: {n_slots} slots, up to {slot_cap} tokens/slot (GET /v1/slots)");
         loop {
             // Drain external cancel/park actions requested via POST /v1/slots/{id}/cancel|park.
-            for (id, action) in door.slots().drain_actions() {
+            for (id, _action) in door.slots().drain_actions() {
                 if let Some(idx) = active.iter().position(|ls| ls.id == id) {
                     let mut ls = active.remove(idx);
-                    let reason = if action == "park" { "stop" } else { "stop" };
-                    write_slot_finish(&mut ls, &self.name, reason);
-                    free_slots.push(ls.slot);
+                    write_slot_finish(&mut ls, &self.name, self.start, "stop");
+                    release_slot(&mut free_slots, &mut slot_cache, ls, false);
                 }
             }
 
@@ -767,21 +883,42 @@ impl super::Server {
                                 continue;
                             }
                         };
-                        let Some(slot) = free_slots.pop() else {
+                        if free_slots.is_empty() {
                             let _ = client.refuse(&super::wire::Refusal::new(503, "all concurrent agent slots are busy"));
                             continue;
-                        };
+                        }
+                        // Pick the free slot whose cached KV history is the longest exact prefix of r.prompt.
+                        let best_pos = free_slots
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, &s)| {
+                                let c = &slot_cache[s];
+                                if !c.is_empty()
+                                    && c.len() < r.prompt.len()
+                                    && r.prompt.starts_with(c)
+                                    && self.m.multislot_slot_pos(s) == Some(c.len())
+                                {
+                                    c.len()
+                                } else {
+                                    0
+                                }
+                            })
+                            .map(|(idx, _)| idx)
+                            .unwrap();
+                        let slot = free_slots.swap_remove(best_pos);
                         let id = next_id;
                         next_id += 1;
                         self.served += 1;
-                        let req_id = super::request_id(api, self.start, self.served);
+                        let served_n = self.served;
+                        let req_id = super::request_id(api, self.start, served_n);
                         let created = super::http::now();
                         let cap = asked.hints.max_ctx.map_or(slot_cap, |m| m.min(slot_cap)) & !3;
                         let base_pos = slot * slot_cap;
 
-                        // Live fork from an active parent slot when X-Keyhole-Parent + X-Keyhole-Fork: live match prefix.
+                        // 1. Live fork from an active parent slot when X-Keyhole-Parent + X-Keyhole-Fork: live match prefix.
                         let mut parent_id = None;
                         let mut cow_tokens = 0usize;
+                        let mut kept_tokens = 0usize;
                         let mut delta_start = 0usize;
                         if asked.hints.fork == ForkMode::Live {
                             if let Some(pref) = asked.hints.parent.as_deref() {
@@ -797,16 +934,29 @@ impl super::Server {
                                     {
                                         parent_id = Some(p.id);
                                         cow_tokens = self.m.multislot_slot_pos(p.slot).unwrap_or(p.prompt.len());
+                                        kept_tokens = cow_tokens;
                                         delta_start = p.prompt.len();
                                     }
                                 }
                             }
                         }
+                        // 2. Otherwise reuse this slot's exact KV prefix cache if r.prompt strictly extends it!
                         if parent_id.is_none() {
-                            if let Err(e) = self.m.multislot_reset_slot(slot, base_pos, cap) {
-                                eprintln!("multislot reset failed for slot {slot}: {e}");
-                                free_slots.push(slot);
-                                continue;
+                            let cached = &slot_cache[slot];
+                            if !cached.is_empty()
+                                && cached.len() < r.prompt.len()
+                                && r.prompt.starts_with(cached)
+                                && self.m.multislot_slot_pos(slot) == Some(cached.len())
+                            {
+                                kept_tokens = cached.len();
+                                delta_start = cached.len();
+                            } else {
+                                slot_cache[slot].clear();
+                                if let Err(e) = self.m.multislot_reset_slot(slot, base_pos, cap) {
+                                    eprintln!("multislot reset failed for slot {slot}: {e}");
+                                    free_slots.push(slot);
+                                    continue;
+                                }
                             }
                         }
                         let mut sock = asked.s;
@@ -828,16 +978,18 @@ impl super::Server {
                                             ("model", self.name.as_str().into()),
                                             ("content", Json::Array(vec![])),
                                             ("stop_reason", Json::Null),
-                                            ("usage", object([("input_tokens", r.prompt.len().into()), ("output_tokens", 0usize.into())])),
+                                            (
+                                                "usage",
+                                                object([
+                                                    ("input_tokens", r.prompt.len().into()),
+                                                    ("output_tokens", 0usize.into()),
+                                                    ("cache_read_input_tokens", kept_tokens.into()),
+                                                ]),
+                                            ),
                                         ]),
                                     ),
                                 ]);
-                                let cb = object([
-                                    ("type", "content_block_start".into()),
-                                    ("index", 0usize.into()),
-                                    ("content_block", object([("type", "text".into()), ("text", "".into())])),
-                                ]);
-                                if write!(sock, "event: message_start\ndata: {ms}\n\nevent: content_block_start\ndata: {cb}\n\n").is_err() {
+                                if write!(sock, "event: message_start\ndata: {ms}\n\n").is_err() {
                                     free_slots.push(slot);
                                     continue;
                                 }
@@ -849,6 +1001,8 @@ impl super::Server {
                             vec![]
                         };
                         let max_tokens = r.limit.min(cap.saturating_sub(pending_pp.len()).max(1));
+                        let reader = self.format.reader(&self.tok, &r.tools, &r.prompt);
+                        let history = r.prompt.clone();
                         active.push(LiveSlot {
                             id,
                             slot,
@@ -856,23 +1010,27 @@ impl super::Server {
                             stream: r.stream,
                             sock,
                             req_id,
+                            served_n,
                             created,
                             hints: asked.hints,
                             parent_id,
                             cow_tokens,
+                            kept_tokens,
                             cap,
                             prompt: r.prompt,
+                            history,
                             pending_pp,
                             last_token: None,
                             generated: 0,
                             max_tokens,
-                            utf8_buf: vec![],
-                            full_text: String::new(),
+                            reader,
+                            blocks: super::messages::Blocks::default(),
+                            answer: super::generate::Answer::default(),
                             prefilled: false,
                             arrived_at: Instant::now(),
                             started_tg: None,
+                            can_cache: true,
                         });
-                        // Loop right back to pick up any other already-queued requests before running PP.
                         continue;
                     }
                 }
@@ -907,7 +1065,7 @@ impl super::Server {
                         eprintln!("multislot prefill failed: {e}");
                         for &i in pp_indices.iter().rev() {
                             let ls = active.remove(i);
-                            free_slots.push(ls.slot);
+                            release_slot(&mut free_slots, &mut slot_cache, ls, false);
                         }
                         continue;
                     }
@@ -939,7 +1097,7 @@ impl super::Server {
                     eprintln!("multislot step failed: {e}");
                     for &i in tg_indices.iter().rev() {
                         let ls = active.remove(i);
-                        free_slots.push(ls.slot);
+                        release_slot(&mut free_slots, &mut slot_cache, ls, false);
                     }
                     continue;
                 }
@@ -950,31 +1108,41 @@ impl super::Server {
             let mut done = Vec::new();
             for (&i, &tok) in tg_indices.iter().zip(next_toks.iter()) {
                 let ls = &mut active[i];
-                if stops.contains(&tok) {
+                let stop = stops.contains(&tok);
+                let events = ls.reader.push(tok, &crate::gguf::bytes(&self.vocab, &[tok]), stop);
+                let mut write_err = false;
+                for ev in &events {
+                    if write_sse_event(ls, &self.name, self.start, ev).is_err() {
+                        write_err = true;
+                        break;
+                    }
+                }
+                if write_err {
+                    ls.can_cache = false;
+                    done.push((i, None)); // disconnected client: drop this slot only
+                    continue;
+                }
+                if stop {
                     done.push((i, Some("stop")));
                     continue;
                 }
                 ls.generated += 1;
-                ls.last_token = Some(tok);
-                ls.utf8_buf.extend_from_slice(&crate::gguf::bytes(&self.vocab, &[tok]));
-                let piece = write_valid_utf8(&mut ls.utf8_buf);
-                if !piece.is_empty() {
-                    ls.full_text.push_str(&piece);
-                    if write_sse_delta(ls, &self.name, &piece).is_err() {
-                        done.push((i, None)); // disconnected client: drop this slot only
-                        continue;
-                    }
-                }
                 if ls.generated >= ls.max_tokens {
                     done.push((i, Some("length")));
+                    continue;
                 }
+                // Only append `tok` to `history` when it will actually be fed into `multislot_step_argmax`
+                // next tick, preserving `ls.history.len() == multislot_slot_pos(ls.slot)`.
+                ls.history.push(tok);
+                ls.last_token = Some(tok);
             }
             for (i, finish) in done.into_iter().rev() {
                 let mut ls = active.remove(i);
+                let ok = finish.is_some();
                 if let Some(reason) = finish {
-                    write_slot_finish(&mut ls, &self.name, reason);
+                    write_slot_finish(&mut ls, &self.name, self.start, reason);
                 }
-                free_slots.push(ls.slot);
+                release_slot(&mut free_slots, &mut slot_cache, ls, ok);
             }
 
             if last_snap.elapsed() >= Duration::from_millis(250) || active.is_empty() {
