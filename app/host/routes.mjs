@@ -107,6 +107,42 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
             tell.emit(tell.snapshot());
             return {};
         },
+        // Optional multi-agent observability & ephemeral "Question annexe" proxies (quietly return empty when offline).
+        "POST /api/slots": async () => {
+            if (!h.ready || !h.engine?.origin) return { slots: [] };
+            try {
+                const r = await fetch(`${h.engine.origin}/v1/slots`);
+                return r.ok ? await r.json() : { slots: [] };
+            } catch { return { slots: [] }; }
+        },
+        "POST /api/slots/action": async b => {
+            const id = Math.trunc(Number(b.id)), action = b.action === "park" ? "park" : "cancel";
+            if (!h.ready || !h.engine?.origin || !Number.isFinite(id) || id <= 0) return { ok: false };
+            try {
+                const r = await fetch(`${h.engine.origin}/v1/slots/${id}/${action}`, { method: "POST" });
+                return r.ok ? await r.json() : { ok: false };
+            } catch { return { ok: false }; }
+        },
+        "POST /api/aside": async b => {
+            if (!h.ready || !h.engine?.origin) throw fail(409, "the engine is not running");
+            const text = String(b.text ?? "").trim();
+            if (!text) throw fail(400, "empty side question");
+            const reqHeaders = { "content-type": "application/json" };
+            for (const [k, v] of Object.entries(b.headers ?? {})) {
+                if (k.toLowerCase().startsWith("x-keyhole-")) reqHeaders[k] = String(v);
+            }
+            const r = await fetch(`${h.engine.origin}/v1/chat/completions`, {
+                method: "POST",
+                headers: reqHeaders,
+                body: JSON.stringify({ messages: [{ role: "user", content: text }], stream: false, max_tokens: 512 }),
+            });
+            if (!r.ok) throw fail(r.status, await r.text().catch(() => "side question failed"));
+            const data = await r.json();
+            return {
+                slotId: Number(r.headers.get("x-keyhole-slot-id") ?? 0) || null,
+                reply: data?.choices?.[0]?.message?.content ?? "",
+            };
+        },
     };
     return h.app ? { ...api, ...mcp?.routes, ...h.app.routes } : api;
 }

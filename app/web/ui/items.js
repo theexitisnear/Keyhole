@@ -4,7 +4,7 @@ import { keyOf, previewOf, relative } from "../pane/paths.js";
 import { difference, partial } from "../text.js";
 import { coloured, prose } from "./blocks.js";
 import { copyButton } from "./copy.js";
-import { el, exact, fill, lasting, number } from "./dom.js";
+import { el, exact, fill, lasting, number, put } from "./dom.js";
 import { page, post, redraw } from "./page.js";
 import { question } from "./question.js";
 import { ended, stamp } from "./stamp.js";
@@ -23,7 +23,7 @@ function fold(n, part, open, summary, ...body) {
 }
 
 // What a call is about, in one line, and how it went.
-const about = (name, a) => ({ Bash: a.command, Glob: a.pattern, Grep: a.pattern, WebSearch: a.query, WebFetch: a.url, Look: a.url ?? a.path ?? a.file_path, Show: a.url ?? a.file_path ?? a.path, Ask: a.question, Skill: a.name, Stop: a.job != null ? `background job ${a.job}` : "" }[name]
+const about = (name, a) => ({ Bash: a.command, Glob: a.pattern, Grep: a.pattern, WebSearch: a.query, WebFetch: a.url, Look: a.url ?? a.path ?? a.file_path, Show: a.url ?? a.file_path ?? a.path, Ask: a.question, Skill: a.name, Agent: a.task, Stop: a.job != null ? `background job ${a.job}` : "" }[name]
     ?? (name.startsWith("mcp__") ? served(name, a) : a.file_path ?? a.path) ?? "");
 /** The same as a row shows it: a file or folder of the conversation's folder that the model named by its whole path, by its
  *  path in that folder, since the row cuts a long line at its end, where the file's name is; the whole path is its title. */
@@ -68,7 +68,7 @@ function outcome(item) {
     return "done";
 }
 // The word before what a call is about: what it does, as the mockup's rows say it.
-const VERBS = { Read: "Read", Write: "Write", Edit: "Edit", Bash: "Run", Glob: "Find", Grep: "Search", WebSearch: "Web search", WebFetch: "Fetch", Show: "Show", Look: "Look", Ask: "Asks", Skill: "Skill", Stop: "Stop" };
+const VERBS = { Read: "Read", Write: "Write", Edit: "Edit", Bash: "Run", Glob: "Find", Grep: "Search", WebSearch: "Web search", WebFetch: "Fetch", Show: "Show", Look: "Look", Ask: "Asks", Skill: "Skill", Agent: "Agent", Stop: "Stop" };
 
 /** What a call that is still being written will do, as far as its arguments have come: the file's content, an
  *  edit's new text, a command. The block has a scroll of its own and follows its end only while it is at its end. */
@@ -158,7 +158,10 @@ function call(item, n) {
         body.push(written());
         if (item.diff) body.push(lines(item.diff, true));
         if (item.pictures) body.push(item.pictures.map(p => viewable(`data:${p.media_type};base64,${p.data}`, item.name === "Look" ? "The page as the model saw it" : "A picture the model read", String(about(item.name, a)) || "A picture the model read")));
-        if (item.result && !item.job) body.push(el("pre", { class: "out" + (item.state === "error" || item.state === "denied" ? " bad" : "") }, item.result));
+        if (item.name === "Agent" && item.sub) {
+            const card = makeSubCard(item.sub);
+            body.push(card);
+        } else if (item.result && !item.job) body.push(el("pre", { class: "out" + (item.state === "error" || item.state === "denied" ? " bad" : "") }, item.result));
         if (item.state === "running") body.push(el("p", { class: "ask-why" }, "Stop ends it."));
         // A write or an edit can be put back while the file is still as this call left it.
         if (item.undo && item.state === "done") body.push(el("button", { type: "button", class: "btn small", onclick: async () => {
@@ -174,11 +177,57 @@ function call(item, n) {
         el("span", { class: "went " + (item.job && item.state === "done" ? jobKind(item.job) : item.state) + (item.undone ? " undone" : "") }, outcome(item)), opener(item)];
     // Open by itself: a question, a failure, a command while it runs (in the background too), a file while the model writes it.
     const live = item.job?.state === "running";
-    const open = asking || item.state === "error" || live || (item.state === "running" && item.name === "Bash") || (item.state === "writing" && (item.name === "Write" || item.name === "Edit"));
+    const open = asking || item.state === "error" || live || (item.state === "running" && (item.name === "Bash" || item.name === "Agent")) || (item.state === "writing" && (item.name === "Write" || item.name === "Edit"));
     const node = fold(n, "tool " + item.state + (live ? " job-live" : ""), open, line, body);
     node.dataset.id = item.id;
     if (item.state === "writing") writing(node, item);
     return node;
+}
+
+/** Builds a clean structured sub-agent card separating output/summary from collapsible thinking. */
+function makeSubCard(sub) {
+    const meta = el("div", { class: "sub-meta num" });
+    const toolsBox = el("div", { class: "sub-tools" });
+    const out = el("pre", { class: "out sub-out" });
+    const thinkPre = el("pre", { class: "out sub-think-pre" });
+    const thinkSum = el("summary", {}, "Thinking");
+    const think = el("details", { class: "sub-think", hidden: true }, thinkSum, thinkPre);
+    const card = el("div", { class: "sub-card" }, meta, toolsBox, out, think);
+    updateSubCard(card, sub);
+    return card;
+}
+
+function updateSubCard(card, sub) {
+    const meta = card.querySelector(".sub-meta");
+    const toolsBox = card.querySelector(".sub-tools");
+    const out = card.querySelector(".sub-out");
+    const think = card.querySelector(".sub-think");
+    const thinkPre = card.querySelector(".sub-think-pre");
+    const parts = [`slot #${sub.slotId}`, `step ${sub.step}`, sub.phase, `${sub.chunks} chunks`];
+    if (sub.truncated) parts.push("truncated");
+    put(meta, parts.join(" · "));
+    const tList = sub.tools ?? [];
+    const tKey = tList.join("|");
+    if (toolsBox.dataset.key !== tKey) {
+        toolsBox.dataset.key = tKey;
+        toolsBox.replaceChildren(...tList.map(t => el("span", { class: "sub-pill" }, t)));
+        toolsBox.hidden = !tList.length;
+    }
+    const text = sub.content || (sub.phase === "thinking" ? "(thinking…)" : "");
+    put(out, text);
+    out.hidden = !text;
+    const hasThink = !!sub.reasoning?.trim();
+    think.hidden = !hasThink;
+    if (hasThink) put(thinkPre, sub.reasoning);
+}
+
+/** Updates a running `Agent` row in place without rebuilding its DOM node (keeps spinner & details open-state smooth). */
+export function patchSub(node, item) {
+    if (item?.name !== "Agent" || !item.sub) return false;
+    const card = node?.querySelector?.(".sub-card");
+    if (!card) return false;
+    updateSubCard(card, item.sub);
+    return true;
 }
 
 /** One item of the conversation as a node; the last one of a turn that has ended with the line of its end under it. */

@@ -23,7 +23,7 @@ import { engine } from "./fake.mjs";
 import { httpServer } from "./fake-mcp-http.mjs";
 import { page, sleep } from "./side.mjs";
 
-const OFFERED = Object.keys(TOOLS).filter(name => name !== "Skill" && name !== "Look");
+const OFFERED = Object.keys(TOOLS).filter(name => name !== "Skill" && name !== "Look" && name !== "Agent");
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "keyhole-mcp-")), folder = path.join(home, "project"), chats = path.join(home, "chats");
 fs.mkdirSync(folder);

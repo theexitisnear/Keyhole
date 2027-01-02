@@ -1364,7 +1364,7 @@ impl Qwen4 {
     /// Of the head's draft step just run (`head_run`, whole): its most likely token, and that
     /// token's probability among the head's ten most likely (llama.cpp's --spec-draft-p-min
     /// quantity). Waits for the step.
-    fn head_top(&mut self) -> (u32, f64) {
+    pub(super) fn head_top(&mut self) -> (u32, f64) {
         let mut top = [(f32::MIN, 0u32); 10];
         let vocab = self.head.as_ref().and_then(|head| head.list.as_ref()).map_or(self.vocab, |list| list.len());
         let host = self.head.as_ref().and_then(|head| head.top_host);

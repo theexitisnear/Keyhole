@@ -16,6 +16,8 @@ import { drawRail, rail } from "./ui/rail.js";
 import { drawScreens, screen } from "./ui/screens.js";
 import { drawSide, side } from "./ui/side.js";
 import { strip } from "./ui/strip.js";
+import { agentsStrip, drawAgentsStrip } from "./ui/agents.js";
+import { createAsideDrawer } from "./ui/aside.js";
 import { drawTop, top } from "./ui/top.js";
 import { viewer } from "./ui/viewer.js";
 
@@ -29,10 +31,39 @@ if (!page.token) {
     try { sessionStorage.setItem("keyhole", page.token); } catch {}
 }
 
+const aside = createAsideDrawer({
+    getParentPos: () => page.state.status?.used ?? 0,
+    onAsk: async (text, headers) => {
+        aside.setReply("…");
+        const answer = await post("/api/aside", { text, headers }).catch(() => ({ status: 500, error: "host unreachable" }));
+        if (answer.status === 200) {
+            aside.setSlotId(answer.slotId ?? null);
+            aside.setReply(answer.reply || "(empty reply)", true);
+        } else {
+            aside.setReply(`Erreur : ${answer.error || answer.status}`, false);
+        }
+    },
+    onInject: (reply) => {
+        redraw.write?.(`[Note annexe]\n${reply}\n\n`);
+        aside.close();
+    },
+    onSummarize: async (slotId) => {
+        aside.setReply("Résumé…");
+        const headers = { "X-Keyhole-Parent": slotId ? String(slotId) : "active", "X-Keyhole-Fork": "live", "X-Keyhole-Ephemeral": "1", "X-Keyhole-Priority": "low" };
+        const answer = await post("/api/aside", { text: "Résume ta réponse précédente en 3 lignes concises.", headers }).catch(() => ({ status: 500 }));
+        if (answer.status === 200) aside.setReply(answer.reply || "", true);
+    },
+    onClose: (slotId) => {
+        if (slotId) post("/api/slots/action", { id: slotId, action: "cancel" }).catch(() => {});
+    },
+});
+aside.bindShortcut(document);
+redraw.aside = () => aside.open();
+
 const said = el("div", { class: "said", "aria-live": "polite" });
 // The frame: the left bar, the middle, and the right bar; with the preview pane open (pane/pane.js), the divider and the
 // pane between the middle and the right bar, which then folds to its strip.
-document.body.append(top, el("div", { class: "frame" }, rail, el("main", { class: "main" }, chatHead, strips, log, composer, screen), divider, pane, side, strip), said, viewer);
+document.body.append(top, el("div", { class: "frame" }, rail, el("main", { class: "main" }, chatHead, agentsStrip, strips, log, composer, screen), divider, pane, side, strip), aside.root, said, viewer);
 redraw.rail = drawRail;
 redraw.focus = focusBox;
 
@@ -66,7 +97,9 @@ function on(e) {
     else if (n !== undefined) {
         if (e.type === "patch" && e.patch.state) e.patch.state === "running" ? running.set(st.chat.items[n].id, Date.now()) : running.delete(st.chat.items[n].id); // a call's start, kept while it runs
         if (e.type === "again") forget(n);
-        touch(n, e.type === "delta" ? "grew" : e.type === "patch" && Object.keys(e.patch).join() === "end" ? "end" : "whole");
+        const keys = e.type === "patch" ? Object.keys(e.patch).sort().join() : "";
+        const how = e.type === "delta" ? "grew" : keys === "end" ? "end" : (keys === "result,sub" || keys === "result") && st.chat.items[n].name === "Agent" ? "sub" : "whole";
+        touch(n, how);
         if (asking) said.textContent = "The model asks for your permission.";
         return soon();
     } else if (e.type === "busy") {
@@ -103,6 +136,16 @@ setInterval(() => {
     for (const node of jobs) { const job = st.chat.items.find(i => i.id === node.dataset.id)?.job; if (job) node.querySelector(".went").textContent = jobWords(job); } // a background job's seconds
 }, 1000);
 setInterval(() => page.state.busy && drawLine(), 250);
+let slotsShown = 0;
+setInterval(async () => {
+    if (!page.token || (!page.state.busy && aside.root.hidden && slotsShown <= 1)) return;
+    const snap = await post("/api/slots").catch(() => null);
+    if (!snap || snap.status !== 200) return;
+    slotsShown = snap.slots?.length ?? 0;
+    drawAgentsStrip(snap, (id, act) => {
+        if (act === "park" || act === "cancel") post("/api/slots/action", { id, action: act }).catch(() => {});
+    });
+}, 500);
 // Esc stops a reply; a question is answered by its buttons alone. An Esc that closes a picture shown whole, or that
 // ends the typing of a character through the system's input method, is that alone.
 document.addEventListener("keydown", e => { if (e.key === "Escape" && page.state.busy && !viewer.open && !e.isComposing && !e.defaultPrevented) post("/api/stop"); });

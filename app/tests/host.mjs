@@ -21,7 +21,7 @@ import { jobs } from "../host/jobs.mjs";
 import { probed } from "../host/preview.mjs";
 import { start } from "../host/start.mjs";
 import { TOOLS } from "../tools/index.mjs";
-const OFFERED = Object.keys(TOOLS).filter(name => name !== "Skill" && name !== "Look"); // Skill is offered only with the setting "Let the model pick skills", Look where the model sees pictures and the host has a browser (app/tests/look.mjs)
+const OFFERED = Object.keys(TOOLS).filter(name => name !== "Skill" && name !== "Look" && name !== "Agent"); // Skill is offered only with the setting "Let the model pick skills", Look where the model sees pictures and the host has a browser (app/tests/look.mjs), Agent when the engine exposes /v1/slots
 import { gitBash } from "../tools/run.mjs";
 import { secret } from "../tools/files.mjs";
 import { toolJob } from "../tools/job.mjs";

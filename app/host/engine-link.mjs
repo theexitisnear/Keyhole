@@ -63,7 +63,7 @@ export function link(h) {
     // Show is offered while the app's setting lets the model open the preview (start.mjs, `showing`), Skill while
     // the app's setting lets the model pick skills (`picking`), and Look where the model sees pictures and the host has a
     // browser to look with (`looking`): the same for as long as one engine runs.
-    const tools = () => DECLARED.filter(t => (t.name !== "Show" || h.showing?.() !== false) && (t.name !== "Skill" || h.picking?.() === true) && (t.name !== "Look" || h.looking?.() === true));
+    const tools = () => DECLARED.filter(t => (t.name !== "Show" || h.showing?.() !== false) && (t.name !== "Skill" || h.picking?.() === true) && (t.name !== "Look" || h.looking?.() === true) && (t.name !== "Agent" || h.multislot?.() === true));
     // `keyhole_chat` names the conversation to the engine, which keeps what it has read of it on the drive under that name
     // where the setting says so (engine/src/server/saved.rs).
     const base = () => ({ model: "keyhole", system: h.mcp?.offer ? told(h.system, h.mcp.offer.instructions) : h.system,

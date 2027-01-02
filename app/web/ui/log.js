@@ -2,7 +2,7 @@
 // a host that is gone), what was said and done, and the empty page before anything is. It follows the end while the
 // person is at the end, and stays where they scrolled to otherwise.
 import { base, el, fill, mark, sign } from "./dom.js";
-import { forget, render, withEnd, writing } from "./items.js";
+import { forget, patchSub, render, withEnd, writing } from "./items.js";
 import { prose } from "./blocks.js";
 import { page, redraw } from "./page.js";
 
@@ -119,6 +119,7 @@ export function drawLog() {
 export function place(n, how = new Set(["whole"])) {
     const item = page.state.chat.items[n], node = items.children[n];
     if (!item) return;
+    if (node && how.has("sub") && !how.has("whole") && patchSub(node.classList.contains("turn-last") ? node.firstChild : node, item)) return;
     if (node && !how.has("whole") && (!how.has("grew") || grown(node.classList.contains("turn-last") ? node.firstChild : node, item))) {
         if (how.has("end") && item.end && !node.classList.contains("turn-last")) { const next = node.nextSibling; items.insertBefore(withEnd(node, item, n), next); }
         return;
