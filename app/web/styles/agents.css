@@ -4,18 +4,20 @@
     flex: none;
     flex-wrap: wrap;
     align-items: center;
-    gap: 8px 10px;
-    min-height: 36px;
-    padding: 5px 14px;
+    gap: 5px 8px;
+    min-height: 32px;
+    padding: 4px 12px;
     background: var(--bar);
     border-bottom: 1px solid var(--line);
     font-size: var(--small);
     color: var(--second);
     position: relative;
     z-index: 2;
+    overflow: hidden;
 }
 .agents-strip[hidden] { display: none; }
 .agents-agg {
+    flex: none;
     font-family: var(--mono);
     font-size: var(--small);
     font-weight: 600;
@@ -32,8 +34,11 @@
 }
 .agents-pill {
     display: inline-flex;
+    flex: 0 1 auto;
     align-items: center;
     gap: 6px;
+    min-width: 0;
+    max-width: 100%;
     padding: 3px 8px;
     border-radius: var(--r-chip);
     background: var(--chip);
@@ -43,9 +48,16 @@
     cursor: pointer;
     white-space: nowrap;
 }
+.agents-pill-text {
+    font-family: var(--font);
+    font-variant-numeric: tabular-nums;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
 .agents-pill:hover { background: var(--hover); }
-.agents-pill.main { border-color: var(--accent); }
-.agents-pill.side { border-color: var(--cool); }
+.agents-pill.role-main { border-color: var(--accent); }
+.agents-pill.role-side { border-color: var(--cool); }
 .agents-dot {
     width: 7px;
     height: 7px;
@@ -53,12 +65,13 @@
     background: var(--faint);
     flex: none;
 }
-.agents-dot.writing { background: var(--good); }
-.agents-dot.reading { background: var(--warm); }
-.agents-dot.tool { background: var(--cool); }
-.agents-dot.parked { background: var(--muted); }
+.agents-dot.state-writing { background: var(--good); }
+.agents-dot.state-reading { background: var(--warm); }
+.agents-dot.state-tool { background: var(--cool); }
+.agents-dot.state-parked { background: var(--muted); }
 .agents-ctl {
     appearance: none;
+    flex: none;
     border: none;
     background: transparent;
     color: var(--muted);
@@ -71,11 +84,13 @@
 .agents-pill:hover .agents-ctl, .agents-ctl:focus-visible { opacity: 1; }
 .agents-ctl:hover { color: var(--text); }
 .agents-vram {
+    flex: none;
     font-family: var(--mono);
     font-size: var(--tiny);
     color: var(--muted);
     white-space: nowrap;
 }
+.agents-vram[hidden] { display: none; }
 .agents-note {
     flex-basis: 100%;
     font-size: var(--tiny);
