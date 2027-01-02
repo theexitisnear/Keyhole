@@ -72,6 +72,11 @@ impl Model for Qwen4 {
     fn multislot_fork_slot_live(&mut self, parent_slot: usize, child_slot: usize, child_base_pos: usize, child_cap: usize) -> io::Result<()> { Qwen4::multislot_fork_slot_live(self, parent_slot, child_slot, child_base_pos, child_cap) }
     fn multislot_prefill(&mut self, slots: &[usize], prompts: &[&[u32]]) -> io::Result<()> { Qwen4::multislot_prefill(self, slots, prompts) }
     fn multislot_step_argmax(&mut self, slots: &[usize], tokens: &[u32]) -> io::Result<Vec<u32>> { Qwen4::multislot_step_argmax(self, slots, tokens) }
+    fn multislot_can_draft_main(&self) -> bool { self.head.is_some() && self.multislot.as_ref().is_some_and(|ms| !ms.def_layers.is_empty()) }
+    fn multislot_slot_prev_acc(&self, slot: usize) -> usize { Qwen4::multislot_state(self, slot).map_or(0, |s| s.prev_acc) }
+    fn multislot_verify_argmax(&mut self, slots: &[usize], slices: &[&[u32]]) -> io::Result<Vec<u32>> { Qwen4::multislot_verify(self, slots, slices, true).map(|(_, ids)| ids) }
+    fn multislot_commit(&mut self, slot: usize, accepted: &[u32]) { Qwen4::multislot_commit(self, slot, accepted) }
+    fn multislot_draft_main(&mut self, main_pos_before: usize, accepted: &[u32], next_tok: u32, draft: usize) -> io::Result<Vec<u32>> { Qwen4::multislot_draft_main(self, main_pos_before, accepted, next_tok, draft) }
 }
 
 #[cfg(test)]

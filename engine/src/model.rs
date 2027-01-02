@@ -274,6 +274,24 @@ pub trait Model {
     fn multislot_step_argmax(&mut self, _slots: &[usize], _tokens: &[u32]) -> io::Result<Vec<u32>> {
         Err(refused())
     }
+
+    fn multislot_can_draft_main(&self) -> bool {
+        false
+    }
+
+    fn multislot_slot_prev_acc(&self, _slot: usize) -> usize {
+        0
+    }
+
+    fn multislot_verify_argmax(&mut self, _slots: &[usize], _slices: &[&[u32]]) -> io::Result<Vec<u32>> {
+        Err(refused())
+    }
+
+    fn multislot_commit(&mut self, _slot: usize, _accepted: &[u32]) {}
+
+    fn multislot_draft_main(&mut self, _main_pos_before: usize, _accepted: &[u32], _next_tok: u32, _draft: usize) -> io::Result<Vec<u32>> {
+        Ok(vec![])
+    }
 }
 
 /// The error of what a model has not, where it was asked for all the same.

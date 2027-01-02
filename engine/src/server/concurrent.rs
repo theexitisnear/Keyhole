@@ -537,6 +537,8 @@ struct LiveSlot {
     history: Vec<u32>,
     pending_pp: Vec<u32>,
     last_token: Option<u32>,
+    main_draft: Option<u32>,
+    main_pos_before: usize,
     generated: usize,
     max_tokens: usize,
     pad_run: usize,
@@ -817,6 +819,16 @@ impl super::Server {
         let layout = slot_layout_env(ctx, n_slots);
         let main_max_ctx = layout[0].1;
         let sub_max_ctx = layout.get(1).unwrap_or(&layout[0]).1;
+        let can_draft = self.m.multislot_can_draft_main();
+        let main_d: usize = if can_draft {
+            std::env::var("KEYHOLE_MS_D")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map_or(1, |d| d.min(1))
+        } else {
+            0
+        };
+        let use_verify = can_draft && main_d > 0 && n_slots <= 4;
         let pad_tok = self.m.vocab().saturating_sub(1) as u32;
         let mut free_slots: Vec<usize> = (0..n_slots).rev().collect();
         let mut slot_cache: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
@@ -885,7 +897,10 @@ impl super::Server {
         } else {
             String::new()
         };
-        eprintln!("  multi-agent concurrent loop: {n_slots} slots [main={}{sub_desc}] (GET /v1/slots)", layout[0].1);
+        let mtp_desc = if use_verify { format!(", main MTP d={main_d}") } else { String::new() };
+        eprintln!("  multi-agent concurrent loop: {n_slots} slots [main={}{sub_desc}]{mtp_desc} (GET /v1/slots)", layout[0].1);
+        // Publish initial snapshot immediately so `/v1/slots` exposes `ctx`/`main_max_ctx`/`sub_max_ctx` before request 1.
+        push_snap(door.slots(), &*self.m, &active, 0.0);
         loop {
             // Drain external cancel/park actions requested via POST /v1/slots/{id}/cancel|park.
             for (id, _action) in door.slots().drain_actions() {
@@ -1138,6 +1153,8 @@ impl super::Server {
                             history,
                             pending_pp,
                             last_token: None,
+                            main_draft: None,
+                            main_pos_before: 0,
                             generated: 0,
                             max_tokens,
                             pad_run: 0,
@@ -1191,14 +1208,16 @@ impl super::Server {
                 for i in pp_indices {
                     let ls = &mut active[i];
                     ls.last_token = ls.pending_pp.last().copied().or_else(|| ls.prompt.last().copied());
+                    ls.main_draft = None;
+                    ls.main_pos_before = self.m.multislot_slot_pos(ls.slot).unwrap_or(ls.prompt.len().saturating_sub(1));
                     ls.pending_pp.clear();
                     ls.prefilled = true;
                     ls.started_tg = Some(Instant::now());
                 }
             }
 
-            // Lockstep TG step across all prefilled slots.
-            let tg_indices: Vec<usize> = active
+            // Lockstep TG step across all prefilled slots (sorted by physical slot so `slot 0` is always row 0).
+            let mut tg_indices: Vec<usize> = active
                 .iter()
                 .enumerate()
                 .filter_map(|(i, ls)| (ls.prefilled && ls.last_token.is_some()).then_some(i))
@@ -1206,69 +1225,193 @@ impl super::Server {
             if tg_indices.is_empty() {
                 continue;
             }
+            tg_indices.sort_by_key(|&i| active[i].slot);
             let tg_slots: Vec<usize> = tg_indices.iter().map(|&i| active[i].slot).collect();
-            let tg_toks: Vec<u32> = tg_indices.iter().map(|&i| active[i].last_token.unwrap()).collect();
-            let t_step = Instant::now();
-            let next_toks = match self.m.multislot_step_argmax(&tg_slots, &tg_toks) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("multislot step failed: {e}");
-                    for &i in tg_indices.iter().rev() {
-                        let ls = active.remove(i);
-                        release_slot(&mut free_slots, &mut slot_cache, ls, false);
-                    }
-                    continue;
-                }
+            let main_first = use_verify && tg_slots[0] == 0;
+            let main_draft_sent = if main_first {
+                let ls0 = &active[tg_indices[0]];
+                if ls0.generated + 1 < ls0.max_tokens { ls0.main_draft } else { None }
+            } else {
+                None
             };
-            agg_tokens += next_toks.len();
-            agg_secs += t_step.elapsed().as_secs_f64();
-
-            let mut done = Vec::new();
-            for (&i, &tok) in tg_indices.iter().zip(next_toks.iter()) {
-                let ls = &mut active[i];
-                if tok == pad_tok {
-                    ls.pad_run += 1;
-                    if ls.pad_run >= 3 {
-                        eprintln!(
-                            "warning: slot #{} (phys={}, base={}, cap={}, pos={}, prompt={}, kept={}, count={}) hit repeated PAD token {tok}; stopping slot cleanly",
-                            ls.id, ls.slot, ls.base_pos, ls.cap, ls.history.len(), ls.prompt.len(), ls.kept_tokens, next_toks.len()
-                        );
-                        ls.can_cache = false;
-                        done.push((i, Some("stop")));
+            let t_step = Instant::now();
+            let (verify_ids, mut step_bufs) = if use_verify && tg_slots.len() <= 4 && tg_slots.iter().all(|&s| s < 4) {
+                let mut bufs: Vec<Vec<u32>> = Vec::with_capacity(tg_indices.len());
+                for (k, &i) in tg_indices.iter().enumerate() {
+                    let tok = active[i].last_token.unwrap();
+                    if k == 0 && main_first {
+                        if let Some(d1) = main_draft_sent {
+                            bufs.push(vec![tok, d1]);
+                            continue;
+                        }
+                    }
+                    bufs.push(vec![tok]);
+                }
+                let refs: Vec<&[u32]> = bufs.iter().map(|v| v.as_slice()).collect();
+                match self.m.multislot_verify_argmax(&tg_slots, &refs) {
+                    Ok(v) => (v, bufs),
+                    Err(e) => {
+                        eprintln!("multislot verify failed: {e}");
+                        for &i in tg_indices.iter().rev() {
+                            let ls = active.remove(i);
+                            release_slot(&mut free_slots, &mut slot_cache, ls, false);
+                        }
                         continue;
                     }
-                } else {
-                    ls.pad_run = 0;
                 }
-                let stop = stops.contains(&tok);
-                let events = ls.reader.push(tok, &crate::gguf::bytes(&self.vocab, &[tok]), stop);
-                let mut write_err = false;
-                for ev in &events {
-                    if write_sse_event(ls, &self.name, self.start, ev).is_err() {
-                        write_err = true;
-                        break;
+            } else {
+                let tg_toks: Vec<u32> = tg_indices.iter().map(|&i| active[i].last_token.unwrap()).collect();
+                let bufs: Vec<Vec<u32>> = tg_toks.iter().map(|&t| vec![t]).collect();
+                match self.m.multislot_step_argmax(&tg_slots, &tg_toks) {
+                    Ok(v) => (v, bufs),
+                    Err(e) => {
+                        eprintln!("multislot step failed: {e}");
+                        for &i in tg_indices.iter().rev() {
+                            let ls = active.remove(i);
+                            release_slot(&mut free_slots, &mut slot_cache, ls, false);
+                        }
+                        continue;
                     }
                 }
-                if write_err {
-                    ls.can_cache = false;
-                    done.push((i, None)); // disconnected client: drop this slot only
-                    continue;
+            };
+            let did_verify = use_verify && tg_slots.len() <= 4 && tg_slots.iter().all(|&s| s < 4);
+            let mut emitted_total = 0usize;
+            let mut off = 0usize;
+            let mut draft_next_main: Option<(usize, usize, Vec<u32>, u32)> = None;
+            let mut done = Vec::new();
+            let mut flush_slot0: Option<(usize, u32)> = None;
+
+            for (pos_k, &i) in tg_indices.iter().enumerate() {
+                let buf = std::mem::take(&mut step_bufs[pos_k]);
+                let is_main = pos_k == 0 && main_first && did_verify;
+                let draft_sent = if is_main && buf.len() > 1 { Some(buf[1]) } else { None };
+                let (accepted, next_tok) = if let Some(d1) = draft_sent {
+                    if verify_ids[off] == d1 {
+                        (vec![buf[0], d1], verify_ids[off + 1])
+                    } else {
+                        (vec![buf[0]], verify_ids[off])
+                    }
+                } else {
+                    (vec![buf[0]], verify_ids[off])
+                };
+                off += buf.len();
+
+                if did_verify {
+                    self.m.multislot_commit(active[i].slot, &accepted);
                 }
-                if stop {
-                    done.push((i, Some("stop")));
-                    continue;
+                let ls = &mut active[i];
+                let mut finish_reason: Option<Option<&'static str>> = None;
+                let mut emitted_for_ls = 0usize;
+                let mut pushed_draft = false;
+
+                // Emit any accepted draft token first, then `next_tok`.
+                let to_emit: Vec<(u32, bool)> = if accepted.len() > 1 {
+                    vec![(accepted[1], true), (next_tok, false)]
+                } else {
+                    vec![(next_tok, false)]
+                };
+                for (tok, is_draft) in to_emit {
+                    if tok == pad_tok {
+                        ls.pad_run += 1;
+                        if ls.pad_run >= 3 {
+                            eprintln!(
+                                "warning: slot #{} (phys={}, base={}, cap={}, pos={}, prompt={}, kept={}, count={}) hit repeated PAD token {tok}; stopping slot cleanly",
+                                ls.id, ls.slot, ls.base_pos, ls.cap, ls.history.len(), ls.prompt.len(), ls.kept_tokens, verify_ids.len()
+                            );
+                            ls.can_cache = false;
+                            finish_reason = Some(Some("stop"));
+                            break;
+                        }
+                    } else {
+                        ls.pad_run = 0;
+                    }
+                    let stop = stops.contains(&tok);
+                    let events = ls.reader.push(tok, &crate::gguf::bytes(&self.vocab, &[tok]), stop);
+                    let mut write_err = false;
+                    for ev in &events {
+                        if write_sse_event(ls, &self.name, self.start, ev).is_err() {
+                            write_err = true;
+                            break;
+                        }
+                    }
+                    if write_err {
+                        ls.can_cache = false;
+                        finish_reason = Some(None);
+                        break;
+                    }
+                    if stop {
+                        if is_draft {
+                            ls.can_cache = false;
+                        } else if is_main && accepted.len() > 1 && ls.history.len() + 1 < ls.cap {
+                            // `draft` was accepted & committed; replay deferred DeltaNet state with `tok` to keep slot_cache[0] hot.
+                            flush_slot0 = Some((i, tok));
+                        } else if is_main && accepted.len() > 1 {
+                            ls.can_cache = false;
+                        }
+                        finish_reason = Some(Some("stop"));
+                        break;
+                    }
+                    ls.generated += 1;
+                    emitted_for_ls += 1;
+                    if ls.generated >= ls.max_tokens {
+                        if is_draft {
+                            ls.can_cache = false;
+                        } else if is_main && accepted.len() > 1 && ls.history.len() + 1 < ls.cap {
+                            flush_slot0 = Some((i, tok));
+                        } else if is_main && accepted.len() > 1 {
+                            ls.can_cache = false;
+                        }
+                        finish_reason = Some(Some("length"));
+                        break;
+                    }
+                    ls.history.push(tok);
+                    ls.last_token = Some(tok);
+                    if is_draft {
+                        pushed_draft = true;
+                    }
                 }
-                ls.generated += 1;
-                if ls.generated >= ls.max_tokens {
-                    done.push((i, Some("length")));
-                    continue;
+                emitted_total += emitted_for_ls;
+                if let Some(reason) = finish_reason {
+                    if is_main && pushed_draft && self.m.multislot_slot_prev_acc(0) > 0 && flush_slot0.is_none() {
+                        ls.can_cache = false;
+                    }
+                    done.push((i, reason));
+                } else if is_main {
+                    let pos_before = ls.main_pos_before;
+                    ls.main_pos_before += accepted.len();
+                    draft_next_main = Some((i, pos_before, accepted, next_tok));
                 }
-                // Only append `tok` to `history` when it will actually be fed into `multislot_step_argmax`
-                // next tick, preserving `ls.history.len() == multislot_slot_pos(ls.slot)`.
-                ls.history.push(tok);
-                ls.last_token = Some(tok);
             }
-            for (i, finish) in done.into_iter().rev() {
+
+            // Catch up single-slot MTP Head on slot 0 and draft 1 token for the next pass.
+            if let Some((i0, pos_before, accepted0, next0)) = draft_next_main {
+                let want = active[i0].generated + 1 < active[i0].max_tokens;
+                if want {
+                    match self.m.multislot_draft_main(pos_before, &accepted0, next0, 1) {
+                        Ok(d) => active[i0].main_draft = d.first().copied(),
+                        Err(e) => {
+                            eprintln!("multislot_draft_main failed: {e}");
+                            active[i0].main_draft = None;
+                        }
+                    }
+                } else {
+                    active[i0].main_draft = None;
+                }
+            }
+            if let Some((i0, tok)) = flush_slot0 {
+                if self.m.multislot_verify_argmax(&[0], &[&[tok]]).is_ok() {
+                    self.m.multislot_commit(0, &[tok]);
+                    active[i0].history.push(tok);
+                } else {
+                    active[i0].can_cache = false;
+                }
+            }
+            agg_tokens += emitted_total;
+            agg_secs += t_step.elapsed().as_secs_f64();
+
+            // Sort `done` descending by index before `active.remove(i)`.
+            done.sort_by(|a, b| b.0.cmp(&a.0));
+            for (i, finish) in done {
                 let mut ls = active.remove(i);
                 let ok = finish.is_some();
                 if let Some(reason) = finish {

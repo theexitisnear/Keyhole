@@ -788,6 +788,9 @@ impl Qwen4 {
             assert!(parent_slot < ms.n_slots && child_slot < ms.n_slots);
             ms.slots[parent_slot]
         };
+        if pst.prev_acc > 0 {
+            return Err(io::Error::other("parent slot has uncommitted deferred DeltaNet state"));
+        }
         let fork_pos = pst.pos;
         let fork_blk = fork_pos / 4;
         let r = fork_pos & 3;
@@ -802,8 +805,40 @@ impl Qwen4 {
             enc.copy_buffer_to_buffer(&tmp, 0, buf, dst_i as u64 * one, one);
         };
         copy_slice(&mut enc, &ms.hist, ms.hist.size() / n, parent_slot, child_slot);
-        for buf in &ms.conv_states {
-            copy_slice(&mut enc, buf, buf.size() / n, parent_slot, child_slot);
+        if let Some(ps) = &ms.ple_snap {
+            let hist_one = ms.hist.size() / n;
+            let src_hist = if parent_slot < k::MAX_DEF_SLOTS {
+                (parent_slot * k::MAX_SNAP + pst.prev_acc) as u64 * hist_one
+            } else {
+                parent_slot as u64 * hist_one
+            };
+            let src_buf = if parent_slot < k::MAX_DEF_SLOTS { ps } else { &ms.hist };
+            // Sync parent's latest deferred `ple_snap` into BOTH child's `ms.hist` (for `multislot_prefill`)
+            // and child's `ple_snap[0]` (for `multislot_verify`).
+            enc.copy_buffer_to_buffer(src_buf, src_hist, &ms.hist, child_slot as u64 * hist_one, hist_one);
+            if child_slot < k::MAX_DEF_SLOTS {
+                let tmp = self.gpu.storage(hist_one);
+                enc.copy_buffer_to_buffer(src_buf, src_hist, &tmp, 0, hist_one);
+                enc.copy_buffer_to_buffer(&tmp, 0, ps, (child_slot * k::MAX_SNAP) as u64 * hist_one, hist_one);
+            }
+        }
+        for (li, buf) in ms.conv_states.iter().enumerate() {
+            let win_one = buf.size() / n;
+            copy_slice(&mut enc, buf, win_one, parent_slot, child_slot);
+            if let Some(cs) = ms.conv_snap.get(li) {
+                let src_win = if parent_slot < k::MAX_DEF_SLOTS {
+                    (parent_slot * k::MAX_SNAP + pst.prev_acc) as u64 * win_one
+                } else {
+                    parent_slot as u64 * win_one
+                };
+                let src_buf = if parent_slot < k::MAX_DEF_SLOTS { cs } else { buf };
+                enc.copy_buffer_to_buffer(src_buf, src_win, buf, child_slot as u64 * win_one, win_one);
+                if child_slot < k::MAX_DEF_SLOTS {
+                    let tmp = self.gpu.storage(win_one);
+                    enc.copy_buffer_to_buffer(src_buf, src_win, &tmp, 0, win_one);
+                    enc.copy_buffer_to_buffer(&tmp, 0, cs, (child_slot * k::MAX_SNAP) as u64 * win_one, win_one);
+                }
+            }
         }
         for buf in &ms.dn_states {
             copy_slice(&mut enc, buf, buf.size() / n, parent_slot, child_slot);
@@ -1232,6 +1267,37 @@ impl Qwen4 {
         self.copied();
         self.exact_mask();
 
+        // Sync `ple_snap`/`conv_snap` -> `ms.hist`/`ms.conv_states` before prefilling a slot that
+        // previously ran `multislot_verify` (otherwise Turn 2+ cache hits would read stale state).
+        {
+            let ms = self.multislot.as_ref().unwrap();
+            if ms.ple_snap.is_some() {
+                let n = ms.n_slots as u64;
+                let hist_one = ms.hist.size() / n;
+                let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+                let mut any = false;
+                for &s in slots {
+                    let st = ms.slots[s];
+                    if st.pos > 0 && s < k::MAX_DEF_SLOTS {
+                        any = true;
+                        if let Some(ps) = &ms.ple_snap {
+                            enc.copy_buffer_to_buffer(ps, (s * k::MAX_SNAP + st.prev_acc) as u64 * hist_one, &ms.hist, s as u64 * hist_one, hist_one);
+                        }
+                        for (li, buf) in ms.conv_states.iter().enumerate() {
+                            if let Some(cs) = ms.conv_snap.get(li) {
+                                let win_one = buf.size() / n;
+                                enc.copy_buffer_to_buffer(cs, (s * k::MAX_SNAP + st.prev_acc) as u64 * win_one, buf, s as u64 * win_one, win_one);
+                            }
+                        }
+                    }
+                }
+                if any {
+                    self.gpu.submit([enc.finish()]);
+                    self.gpu.wait();
+                }
+            }
+        }
+
         let (d, layers, used) = (self.d, self.layers, self.used);
         self.routed.clear();
         self.routed.resize(count * layers * used, NONE);
@@ -1344,11 +1410,41 @@ impl Qwen4 {
         loop_res?;
 
         // Advance each slot's logical position and n-gram history tokens.
+        // Also mirror `ms.hist`/`ms.conv_states` -> `ple_snap[slot, 0]`/`conv_snap[slot, 0]` so
+        // `multislot_verify` starts from the exact post-prefill recurrent state.
+        {
+            let ms = self.multislot.as_ref().unwrap();
+            if ms.ple_snap.is_some() {
+                let n = ms.n_slots as u64;
+                let hist_one = ms.hist.size() / n;
+                let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+                let mut any = false;
+                for &s in slots {
+                    if s < k::MAX_DEF_SLOTS {
+                        any = true;
+                        if let Some(ps) = &ms.ple_snap {
+                            enc.copy_buffer_to_buffer(&ms.hist, s as u64 * hist_one, ps, (s * k::MAX_SNAP) as u64 * hist_one, hist_one);
+                        }
+                        for (li, buf) in ms.conv_states.iter().enumerate() {
+                            if let Some(cs) = ms.conv_snap.get(li) {
+                                let win_one = buf.size() / n;
+                                enc.copy_buffer_to_buffer(buf, s as u64 * win_one, cs, (s * k::MAX_SNAP) as u64 * win_one, win_one);
+                            }
+                        }
+                    }
+                }
+                if any {
+                    self.gpu.submit([enc.finish()]);
+                    self.gpu.wait();
+                }
+            }
+        }
         let ms = self.multislot.as_mut().unwrap();
         for ((&s, &toks), nb) in slots.iter().zip(prompts.iter()).zip(new_befores) {
             let st = &mut ms.slots[s];
             st.pos += toks.len();
             st.before = nb;
+            st.prev_acc = 0;
         }
         Ok(())
     }
