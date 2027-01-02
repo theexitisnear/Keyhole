@@ -120,8 +120,9 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
                 const r = await fetch(`${h.engine.origin}/v1/slots`);
                 if (!r.ok) return { slots: [] };
                 const snap = await r.json();
-                h.slotsMeta = { ctx: snap.ctx || 0, main_max_ctx: snap.main_max_ctx || 0, sub_max_ctx: snap.sub_max_ctx || 0 };
+                h.slotsMeta = { ctx: snap.ctx || 0, main_max_ctx: snap.main_max_ctx || 0, sub_max_ctx: snap.sub_max_ctx || 0, n_slots: snap.n_slots || 0, sub_slots: snap.sub_slots || 0 };
                 snap.subagentCap = h.subagentMaxCtx?.() ?? 8192;
+                snap.maxSubagents = h.maxSubagents?.() ?? 3;
                 return snap;
             } catch { return { slots: [] }; }
         },

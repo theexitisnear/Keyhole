@@ -64,7 +64,7 @@ export async function start(opts) {
             listening: opts.listening === undefined ? listening(allowed.ports) : opts.listening },
         notes: [], // what the model is told with the person's next message, each { text, call }: a change of its own that was undone (`call`: the call that made it)
         chat: fresh(root), chats: kept(opts.chats), busy: false, abort: null, ready: false, used: 0, shown: "", settle: null, tally: null, flying: null, toldTurn: "",
-        queue: new Map(), slotsMeta: { ctx: 0, main_max_ctx: 0, sub_max_ctx: 0 },
+        queue: new Map(), slotsMeta: { ctx: 0, main_max_ctx: 0, sub_max_ctx: 0, n_slots: 0, sub_slots: 0 },
         leaving: null, mcp: null, app: null, next: null, // next: the new version's Keyhole.exe, started as this app quits (an update's restart)
         unclaimed: !!opts.window, // without a window the token goes to whoever started the host, on its standard output
         log: line => opts.quiet || console.error(line),
@@ -107,6 +107,15 @@ export async function start(opts) {
         const userCap = Number(opts.app?.settings?.get().subagentCtx) || 0;
         return Math.max(1024, (userCap > 0 ? Math.min(userCap, engineCap) : engineCap) & ~3);
     };
+    // Max parallel sub-agents (slot 0 stays reserved for main; engine hard cap is 16 slots = 15 sub-agents).
+    h.maxSubagents = () => {
+        const engineSub = Number(h.slotsMeta?.sub_slots) || Math.max(1, (Number(h.slotsMeta?.n_slots) || 4) - 1);
+        const userChoice = Number(opts.app?.settings?.get().maxAgents) || 0;
+        const gpu = h.app?.view?.()?.pc?.gpu;
+        const vramGb = Number(gpu?.bytes) > 0 ? Number(gpu.bytes) / (1024 ** 3) : (Number(h.status?.view?.()?.load?.budget) || 16);
+        const hwRec = vramGb >= 24 ? 7 : vramGb >= 14 ? 3 : 2;
+        return Math.max(1, Math.min(15, userChoice > 0 ? Math.min(userChoice, engineSub) : Math.min(hwRec, engineSub)));
+    };
     const probeSlots = async () => {
         if (!h.engine?.origin) return;
         try {
@@ -114,7 +123,7 @@ export async function start(opts) {
             h.multislotOn = r.ok;
             if (r.ok) {
                 const snap = await r.json().catch(() => null);
-                if (snap) h.slotsMeta = { ctx: snap.ctx || 0, main_max_ctx: snap.main_max_ctx || 0, sub_max_ctx: snap.sub_max_ctx || 0 };
+                if (snap) h.slotsMeta = { ctx: snap.ctx || 0, main_max_ctx: snap.main_max_ctx || 0, sub_max_ctx: snap.sub_max_ctx || 0, n_slots: snap.n_slots || 0, sub_slots: snap.sub_slots || 0 };
             }
         } catch { h.multislotOn = false; }
     };
@@ -155,10 +164,10 @@ export async function start(opts) {
     } });
     h.env.jobs = h.jobs;
     // Background sub-agents (subagents.mjs): update the spawning Agent card in place, even after its turn ended.
-    h.subagents = subagents({ update(job, card, note) {
+    h.subagents = subagents({ maxConcurrent: () => h.maxSubagents(), update(job, card, note) {
         const n = job.chat === h.chat.id ? h.chat.items.findIndex(item => item.id === job.call) : -1;
-        if (n >= 0) { tell.patch(n, { sub: card, result: note }); if (job.state !== "running") chats.save(); }
-        else if (job.state !== "running") chats.change(job.chat, items => { const item = items.find(i => i.id === job.call); if (item) Object.assign(item, { sub: card, result: note }); });
+        if (n >= 0) { tell.patch(n, { sub: card, result: note }); if (job.state !== "running" && job.state !== "queued") chats.save(); }
+        else if (job.state !== "running" && job.state !== "queued") chats.change(job.chat, items => { const item = items.find(i => i.id === job.call); if (item) Object.assign(item, { sub: card, result: note }); });
     } });
     h.env.subagents = h.subagents;
     h.env.subagentMaxCtx = h.subagentMaxCtx;

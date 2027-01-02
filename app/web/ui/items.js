@@ -176,7 +176,7 @@ function call(item, n) {
     const line = [el("span", { class: "verb", "data-verb": verb }, verb), el("span", { class: "about", title: shown.title }, exact(shown.text)),
         el("span", { class: "went " + (item.job && item.state === "done" ? jobKind(item.job) : item.state) + (item.undone ? " undone" : "") }, outcome(item)), opener(item)];
     // Open by itself: a question, a failure, a command while it runs (in the background too), a file while the model writes it.
-    const live = item.job?.state === "running" || (item.name === "Agent" && item.sub?.state === "running");
+    const live = item.job?.state === "running" || (item.name === "Agent" && (item.sub?.state === "running" || item.sub?.state === "queued"));
     const open = asking || item.state === "error" || live || (item.state === "running" && (item.name === "Bash" || item.name === "Agent")) || (item.state === "writing" && (item.name === "Write" || item.name === "Edit"));
     const node = fold(n, "tool " + item.state + (live ? " job-live" : ""), open, line, body);
     node.dataset.id = item.id;
@@ -218,7 +218,7 @@ function updateSubCard(card, sub) {
     if (sub.truncated) parts.push("truncated");
     put(meta, parts.join(" · "));
     if (stopBtn) {
-        const runningSub = sub.state === "running" && !!sub.jobId;
+        const runningSub = (sub.state === "running" || sub.state === "queued") && !!sub.jobId;
         stopBtn.hidden = !runningSub;
         stopBtn.dataset.jobId = sub.jobId ?? "";
         if (runningSub) stopBtn.disabled = false;
@@ -247,7 +247,7 @@ export function patchSub(node, item) {
     if (item?.name !== "Agent" || !item.sub) return false;
     const card = node?.querySelector?.(".sub-card");
     if (!card) return false;
-    node.classList.toggle("job-live", item.sub.state === "running");
+    node.classList.toggle("job-live", item.sub.state === "running" || item.sub.state === "queued");
     updateSubCard(card, item.sub);
     return true;
 }

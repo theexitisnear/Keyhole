@@ -13,11 +13,17 @@ const short = text => {
 };
 const secs = ms => Math.max(0, Math.round(ms / 1000));
 
-/** Creates the per-host sub-agent job registry. */
-export function subagents({ update }) {
+/** Creates the per-host sub-agent job registry with an optional FIFO concurrency limit (`maxConcurrent`). */
+export function subagents({ update, maxConcurrent = () => 3 }) {
     const all = new Map();
     const notes = new Map(); // chatId -> [{ id, line }]
+    const pending = []; // FIFO [{ j, runner }] waiting for a free sub-agent slot
     let nextId = 1;
+    const runningCount = () => {
+        let k = 0;
+        for (const j of all.values()) if (j.state === "running") k++;
+        return k;
+    };
 
     const cardOf = j => ({
         jobId: j.id,
@@ -41,7 +47,9 @@ export function subagents({ update }) {
         if (j.truncated) bits.push(`truncated at max_tokens=${j.maxTokens}`);
         if (j.reasoning.length) bits.push(`thinking: ${j.reasoning.length} chars`);
         const lines = [`[${bits.join(" · ")}]`];
-        if (j.state === "running") {
+        if (j.state === "queued") {
+            lines.push(`Queued waiting for a free sub-agent slot (slot 0 is reserved for main). It will start automatically; call Agent with job_id="${j.id}" and wait_s=60 later if needed.`);
+        } else if (j.state === "running") {
             lines.push(`Still running (step ${j.step}, ${j.phase}). Continue other work, or call Agent with job_id="${j.id}" and wait_s=60 to wait/check.`);
             if (j.output.trim()) lines.push(`Partial output:\n${j.output.slice(-2000)}`);
         } else if (j.state === "error") {
@@ -73,12 +81,63 @@ export function subagents({ update }) {
     };
 
     const finish = (j, state, patch = {}) => {
-        if (j.state !== "running") return;
+        if (j.state !== "running" && j.state !== "queued") return;
         Object.assign(j, patch, { state, ms: Date.now() - j.since });
         update(j, cardOf(j), format(j));
         for (const r of j.waiters.splice(0)) r();
         // Wait one microtask so an active `wait()` caller can mark `notified = true` first.
         queueMicrotask(() => { if (!j.notified && j.state !== "stopping_silent") queueNote(j); });
+        pump();
+    };
+
+    const launch = (j, runner) => {
+        j.state = "running";
+        j.phase = "starting";
+        j.since = Date.now();
+        const controls = {
+            signal: j.abort.signal,
+            progress({ slotId, step, phase, chunks, tools, content, reasoning, truncated }) {
+                if (j.state !== "running") return;
+                if (slotId != null) j.slotId = String(slotId);
+                if (step != null) j.step = step;
+                if (phase != null) j.phase = phase;
+                if (chunks != null) j.chunks = chunks;
+                if (Array.isArray(tools)) j.tools = [...tools];
+                if (content !== undefined) j.output = String(content).slice(-MAX_OUTPUT_KEEP);
+                if (reasoning !== undefined) j.reasoning = String(reasoning).slice(-MAX_REASONING_KEEP);
+                if (truncated !== undefined) j.truncated = !!truncated;
+                update(j, cardOf(j), `[sub-agent #${j.id} · slot #${j.slotId} · step ${j.step} · ${j.phase}]`);
+            },
+        };
+        update(j, cardOf(j), `[sub-agent #${j.id} · starting]`);
+        Promise.resolve()
+            .then(() => runner(j, controls))
+            .then(res => {
+                if (j.state !== "running") return;
+                if (j.abort.signal.aborted) return finish(j, "stopped");
+                finish(j, "done", {
+                    slotId: res?.slotId != null ? String(res.slotId) : j.slotId,
+                    step: res?.step ?? j.step,
+                    chunks: res?.chunks ?? j.chunks,
+                    tools: Array.isArray(res?.tools) ? [...res.tools] : j.tools,
+                    output: String(res?.content ?? j.output).slice(-MAX_OUTPUT_KEEP),
+                    reasoning: String(res?.reasoning ?? j.reasoning).slice(-MAX_REASONING_KEEP),
+                    truncated: !!res?.truncated,
+                });
+            })
+            .catch(err => {
+                if (j.state !== "running") return;
+                if (j.abort.signal.aborted) finish(j, "stopped");
+                else finish(j, "error", { error: String(err?.message ?? err) });
+            });
+    };
+
+    const pump = () => {
+        const cap = Math.max(1, Math.trunc(Number(maxConcurrent()) || 1));
+        while (pending.length > 0 && runningCount() < cap) {
+            const next = pending.shift();
+            if (next.j.state === "queued" && !next.j.abort.signal.aborted) launch(next.j, next.runner);
+        }
     };
 
     async function cancelSlot(origin, slotId) {
@@ -87,55 +146,22 @@ export function subagents({ update }) {
     }
 
     return {
-        /** Starts a new async sub-agent job running `runner(job, controls)` in the background. */
+        /** Starts a new async sub-agent job (or queues it FIFO when all sub-agent slots are busy). */
         create({ chat, call, task, maxCtx, maxTokens, engineOrigin }, runner) {
             const id = String(nextId++);
             const abort = new AbortController();
             let doneResolve;
             const done = new Promise(resolve => (doneResolve = resolve));
             const j = {
-                id, chat, call, task: short(task), slotId: "?", state: "running",
-                since: Date.now(), ms: 0, step: 1, phase: "starting", chunks: 0,
+                id, chat, call, task: short(task), slotId: "?", state: "queued",
+                since: Date.now(), ms: 0, step: 1, phase: "queued", chunks: 0,
                 tools: [], output: "", reasoning: "", truncated: false, error: "",
                 maxCtx, maxTokens, engineOrigin, abort, waiters: [doneResolve], done, notified: false,
             };
             all.set(id, j);
-            const controls = {
-                signal: abort.signal,
-                progress({ slotId, step, phase, chunks, tools, content, reasoning, truncated }) {
-                    if (j.state !== "running") return;
-                    if (slotId != null) j.slotId = String(slotId);
-                    if (step != null) j.step = step;
-                    if (phase != null) j.phase = phase;
-                    if (chunks != null) j.chunks = chunks;
-                    if (Array.isArray(tools)) j.tools = [...tools];
-                    if (content !== undefined) j.output = String(content).slice(-MAX_OUTPUT_KEEP);
-                    if (reasoning !== undefined) j.reasoning = String(reasoning).slice(-MAX_REASONING_KEEP);
-                    if (truncated !== undefined) j.truncated = !!truncated;
-                    update(j, cardOf(j), `[sub-agent #${j.id} · slot #${j.slotId} · step ${j.step} · ${j.phase}]`);
-                },
-            };
-            update(j, cardOf(j), `[sub-agent #${j.id} · starting]`);
-            Promise.resolve()
-                .then(() => runner(j, controls))
-                .then(res => {
-                    if (j.state !== "running") return;
-                    if (abort.signal.aborted) return finish(j, "stopped");
-                    finish(j, "done", {
-                        slotId: res?.slotId != null ? String(res.slotId) : j.slotId,
-                        step: res?.step ?? j.step,
-                        chunks: res?.chunks ?? j.chunks,
-                        tools: Array.isArray(res?.tools) ? [...res.tools] : j.tools,
-                        output: String(res?.content ?? j.output).slice(-MAX_OUTPUT_KEEP),
-                        reasoning: String(res?.reasoning ?? j.reasoning).slice(-MAX_REASONING_KEEP),
-                        truncated: !!res?.truncated,
-                    });
-                })
-                .catch(err => {
-                    if (j.state !== "running") return;
-                    if (abort.signal.aborted) finish(j, "stopped");
-                    else finish(j, "error", { error: String(err?.message ?? err) });
-                });
+            pending.push({ j, runner });
+            update(j, cardOf(j), `[sub-agent #${j.id} · queued]`);
+            pump();
             return j;
         },
 
@@ -151,17 +177,19 @@ export function subagents({ update }) {
         async check(id, { chat, waitMs = 0, includeReasoning = false } = {}) {
             const j = this.get(id, chat);
             if (!j) throw new Error(`no sub-agent job "${id}" in this conversation`);
-            if (j.state === "running" && waitMs > 0) {
+            if ((j.state === "running" || j.state === "queued") && waitMs > 0) {
                 await Promise.race([j.done, new Promise(resolve => setTimeout(resolve, waitMs))]);
             }
-            if (j.state !== "running") j.notified = true;
+            if (j.state !== "running" && j.state !== "queued") j.notified = true;
             return { text: format(j, { includeReasoning }), sub: cardOf(j), job: j };
         },
 
         async stop(id, { chat, engineOrigin } = {}) {
             const j = this.get(id, chat);
             if (!j) throw new Error(`no sub-agent job "${id}" in this conversation`);
-            if (j.state !== "running") return { text: format(j), sub: cardOf(j), job: j };
+            if (j.state !== "running" && j.state !== "queued") return { text: format(j), sub: cardOf(j), job: j };
+            const qi = pending.findIndex(x => x.j === j);
+            if (qi >= 0) pending.splice(qi, 1);
             j.notified = true;
             j.abort.abort();
             await cancelSlot(engineOrigin || j.engineOrigin, j.slotId);
@@ -177,13 +205,16 @@ export function subagents({ update }) {
         },
 
         runningFor(chat) {
-            return [...all.values()].filter(j => j.chat === chat && j.state === "running");
+            return [...all.values()].filter(j => j.chat === chat && (j.state === "running" || j.state === "queued"));
         },
 
         async stopChat(chat, engineOrigin) {
+            for (let i = pending.length - 1; i >= 0; i--) {
+                if (pending[i].j.chat === chat) pending.splice(i, 1);
+            }
             for (const j of [...all.values()]) {
                 if (j.chat !== chat) continue;
-                if (j.state === "running") {
+                if (j.state === "running" || j.state === "queued") {
                     j.notified = true;
                     j.abort.abort();
                     cancelSlot(engineOrigin || j.engineOrigin, j.slotId);
@@ -195,8 +226,9 @@ export function subagents({ update }) {
         },
 
         stopAll(engineOrigin) {
+            pending.length = 0;
             for (const j of [...all.values()]) {
-                if (j.state === "running") {
+                if (j.state === "running" || j.state === "queued") {
                     j.notified = true;
                     j.abort.abort();
                     cancelSlot(engineOrigin || j.engineOrigin, j.slotId);
