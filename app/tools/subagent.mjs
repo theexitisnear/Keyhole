@@ -71,17 +71,27 @@ export async function subagent(input, env) {
         headers["X-Keyhole-Fork"] = "live";
     }
     const messages = [
-        { role: "system", content: "You are a concise sub-agent working on one delegated task. Use the available tools to read or write files directly when asked, and keep your final reply short and factual." },
+        { role: "system", content: "You are a concise sub-agent working on one delegated task. Use Read, Write, Edit, Glob, or Grep directly when asked. For large files, write valid JSON strings and split long writes with mode=create followed by mode=append. Keep your final reply short and factual." },
         { role: "user", content: task },
     ];
     let slotId = "?", finalContent = "", finalReasoning = "", finalFinish = "", totalChunks = 0;
     const actions = [];
     let lastEmit = 0;
-    const emit = (force, note) => {
+    const makeSub = (step, phase, content, reasoning) => ({
+        slotId,
+        step,
+        phase,
+        chunks: totalChunks,
+        tools: [...actions],
+        content: String(content ?? "").slice(-4000),
+        reasoning: String(reasoning ?? "").slice(-4000),
+        truncated: finalFinish === "length",
+    });
+    const emit = (force, note, sub) => {
         const now = Date.now();
         if (!force && now - lastEmit < 150) return;
         lastEmit = now;
-        env.onProgress?.(note);
+        env.onProgress?.(note, sub);
     };
 
     for (let step = 1; step <= (useTools ? MAX_STEPS : 1); step++) {
@@ -98,9 +108,19 @@ export async function subagent(input, env) {
         }
         slotId = resp.headers.get("x-keyhole-slot-id") ?? slotId;
         const turn = await readSseTurn(resp, (st) => {
-            const tail = (st.content || st.reasoning).slice(-140).replace(/\s+/g, " ");
             const phase = st.calls > 0 ? `${st.calls} tool call(s)` : st.content ? "writing" : "thinking";
-            emit(false, `[slot #${slotId} · step ${step} · ${phase} · ${totalChunks + st.chunks} chunks]${tail ? `\n${tail}` : ""}`);
+            const tail = (st.content || st.reasoning).slice(-140).replace(/\s+/g, " ");
+            const sub = {
+                slotId,
+                step,
+                phase,
+                chunks: totalChunks + st.chunks,
+                tools: [...actions],
+                content: st.content.slice(-4000),
+                reasoning: st.reasoning.slice(-4000),
+                truncated: false,
+            };
+            emit(false, `[slot #${slotId} · step ${step} · ${phase} · ${sub.chunks} chunks]${tail ? `\n${tail}` : ""}`, sub);
         });
         totalChunks += turn.chunks;
         finalContent = turn.content;
@@ -117,11 +137,11 @@ export async function subagent(input, env) {
         for (const c of turn.calls) {
             let args = {};
             try { args = JSON.parse(c.arguments || "{}"); } catch {
-                messages.push({ role: "tool", tool_call_id: c.id, content: "Error: invalid JSON arguments" });
+                messages.push({ role: "tool", tool_call_id: c.id, content: "Error: invalid JSON arguments (retry with smaller chunks using mode=create then mode=append and properly escaped JSON)" });
                 actions.push(`${c.name} (bad JSON)`);
                 continue;
             }
-            emit(true, `[slot #${slotId} · step ${step}] running ${c.name} ${args.file_path ?? args.pattern ?? ""}…`);
+            emit(true, `[slot #${slotId} · step ${step}] running ${c.name} ${args.file_path ?? args.pattern ?? ""}…`, makeSub(step, `running ${c.name}`, finalContent, finalReasoning));
             try {
                 const res = await env.runSubTool(c.name, args);
                 actions.push(`${c.name}${args.file_path ? ` ${args.file_path}` : ""}`);
@@ -137,7 +157,8 @@ export async function subagent(input, env) {
     const body = finalContent.trim()
         ? finalContent.trim()
         : finalReasoning.trim()
-            ? `(ran out of tokens while thinking; last thought: ${finalReasoning.trim().slice(-240)})`
+            ? `(ran out of tokens while thinking; expand Thinking to inspect)`
             : "(empty reply)";
-    return `${head}\n${body}`;
+    const sub = makeSub(useTools ? actions.length + 1 : 1, "done", body, finalReasoning);
+    return { text: `${head}\n${body}`, sub };
 }

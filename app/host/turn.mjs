@@ -311,7 +311,7 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
             else {
                 if (call.name === "Bash") h.left.runs(h.chat.id);
                 const subEnv = call.name === "Agent" ? {
-                    onProgress: (text) => tell.patch(n, { result: text }),
+                    onProgress: (text, sub) => tell.patch(n, sub ? { result: text, sub } : { result: text }),
                     runSubTool: async (name, input) => {
                         if (!["Read", "Write", "Edit", "Glob", "Grep"].includes(name)) throw new Error(`tool ${name} not available in sub-agent`);
                         const need = decide(name, input, { ...h.allowed, output: h.jobs?.place(h.chat.id) });
@@ -325,11 +325,11 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
                 } : {};
                 out = await TOOLS[call.name].run(call.input, { ...h.env, ...subEnv, signal, chat: h.chat.id, call: call.id });
             }
-            const { text, pictures = [], diff, show, after } = typeof out === "string" ? { text: out } : out;
+            const { text, pictures = [], diff, show, after, sub } = typeof out === "string" ? { text: out } : out;
             const undo = !!kept && changes.after(call, kept);
             if (show) { reply.shown = true; tell.emit({ type: "show", show }); } // the page opens it beside the chat, without taking the focus
             const words = after ? text + await after : text; // what a tool learns once its work is done: of a page shown, what went wrong as it loaded (tools/show.mjs)
-            tell.patch(n, { state: "done", result: words, ...(diff && { diff }), ...(pictures.length && { pictures: pictures.map(p => p.source) }), ...(undo && { undo: true }) });
+            tell.patch(n, { state: "done", result: words, ...(sub && { sub }), ...(diff && { diff }), ...(pictures.length && { pictures: pictures.map(p => p.source) }), ...(undo && { undo: true }) });
             return result(pictures.length ? [{ type: "text", text: words }, ...pictures] : words);
         } catch (e) {
             return failed(wordsOf(e, file(call.input)));

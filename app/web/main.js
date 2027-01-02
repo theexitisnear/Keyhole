@@ -63,7 +63,7 @@ redraw.aside = () => aside.open();
 const said = el("div", { class: "said", "aria-live": "polite" });
 // The frame: the left bar, the middle, and the right bar; with the preview pane open (pane/pane.js), the divider and the
 // pane between the middle and the right bar, which then folds to its strip.
-document.body.append(top, agentsStrip, el("div", { class: "frame" }, rail, el("main", { class: "main" }, chatHead, strips, log, composer, screen), divider, pane, side, strip), aside.root, said, viewer);
+document.body.append(top, el("div", { class: "frame" }, rail, el("main", { class: "main" }, chatHead, agentsStrip, strips, log, composer, screen), divider, pane, side, strip), aside.root, said, viewer);
 redraw.rail = drawRail;
 redraw.focus = focusBox;
 
@@ -97,7 +97,9 @@ function on(e) {
     else if (n !== undefined) {
         if (e.type === "patch" && e.patch.state) e.patch.state === "running" ? running.set(st.chat.items[n].id, Date.now()) : running.delete(st.chat.items[n].id); // a call's start, kept while it runs
         if (e.type === "again") forget(n);
-        touch(n, e.type === "delta" ? "grew" : e.type === "patch" && Object.keys(e.patch).join() === "end" ? "end" : "whole");
+        const keys = e.type === "patch" ? Object.keys(e.patch).sort().join() : "";
+        const how = e.type === "delta" ? "grew" : keys === "end" ? "end" : (keys === "result,sub" || keys === "result") && st.chat.items[n].name === "Agent" ? "sub" : "whole";
+        touch(n, how);
         if (asking) said.textContent = "The model asks for your permission.";
         return soon();
     } else if (e.type === "busy") {
