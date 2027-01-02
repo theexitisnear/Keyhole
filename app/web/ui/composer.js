@@ -67,9 +67,10 @@ async function think(word) {
     drawComposer();
 }
 const under = el("p", { class: "under" });
+const asideBtn = el("button", { type: "button", class: "icon-btn aside-btn", title: "Question annexe sans interrompre (Ctrl+K)", "aria-label": "Question annexe", hidden: true, onclick: () => redraw.aside?.() }, "↳ Annexe");
 const claudeBar = el("p", { class: "claude-bar", role: "status", hidden: true });
 export const composer = el("footer", { class: "composer" }, jump, el("div", { class: "column" }, claudeBar, statusLine, waiting,
-    el("div", { class: "entry" }, menu, box, el("div", { class: "controls" }, more, picker, asksSwitch, effort, action)), under));
+    el("div", { class: "entry" }, menu, box, el("div", { class: "controls" }, more, picker, asksSwitch, effort, asideBtn, action)), under));
 export const focusBox = () => box.focus();
 
 function tall() { box.style.height = "auto"; box.style.height = Math.min(box.scrollHeight, 260) + "px"; }
@@ -91,6 +92,7 @@ export function drawComposer() {
             : el("button", { type: "button", class: "btn primary send", "aria-label": "Send", onclick: send }, sign("send", 15)));
     }
     if (!state.busy) action.firstChild.disabled = !can;
+    asideBtn.hidden = !state.busy;
     more.classList.toggle("off", !s.sees);
     more.title = s.sees ? "Add a picture (or paste one, or drop it on the window)" : "This model does not see pictures";
     asks.checked = !state.allow;
