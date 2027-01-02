@@ -1594,4 +1594,56 @@ impl Qwen4 {
         }
         Ok((out, ids))
     }
+
+    /// Saves row `row_idx` of `head.x` (after `multislot_verify` leaves slot 0's residuals at
+    /// `0..k_0`) into `head.last`. Zero shader changes, zero extra VRAM.
+    pub fn multislot_head_save_last(&self, row_idx: usize) {
+        let Some(head) = self.head.as_ref() else { return };
+        let row = (16 * self.d) as u64;
+        let mut enc = self.gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&head.x, row_idx as u64 * row, &head.last, 0, row);
+        self.gpu.submit([enc.finish()]);
+        self.gpu.wait();
+    }
+
+    /// Catches up the single-slot MTP `Head` on `slot 0` (`main` priority slot) after a
+    /// `multislot_verify` pass and drafts `draft` speculative tokens for `slot 0` while `side`
+    /// slots stay at `d = 0` (or use zero-cost `WorkspaceLookup`).
+    ///
+    /// Requires `self.head.is_some()` and that `slot 0` was placed at row offset `0` in the
+    /// preceding `multislot_verify` call. Leaves `head.last` synchronized with the last accepted
+    /// token's residual.
+    pub fn multislot_draft_main(
+        &mut self,
+        main_pos_before: usize,
+        accepted: &[u32],
+        next_tok: u32,
+        draft: usize,
+    ) -> io::Result<Vec<u32>> {
+        if self.head.is_none() || draft == 0 {
+            return Ok(vec![]);
+        }
+        self.behind_last = None;
+        self.guess = None;
+        self.chain_now = None;
+        let acc = accepted.len();
+        assert!(acc >= 1);
+        if acc > 1 {
+            // Reads head.last (pos_before - 1) and head.x[0..acc-1], writes head.x[acc-1] -> head.last.
+            self.head_run(main_pos_before + 1, &accepted[1..], 0, false, Some(acc - 1), 0);
+        } else {
+            self.multislot_head_save_last(0);
+        }
+        let mut drafts = Vec::with_capacity(draft);
+        let mut cur = next_tok;
+        let base_pos = main_pos_before + acc;
+        for j in 0..draft {
+            let shift = if j == 0 { 1 } else { 0 };
+            self.head_run(base_pos + j, &[cur], shift, true, None, 0);
+            let (tok, _) = self.head_top();
+            drafts.push(tok);
+            cur = tok;
+        }
+        Ok(drafts)
+    }
 }

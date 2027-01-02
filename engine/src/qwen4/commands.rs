@@ -1270,6 +1270,7 @@ pub fn command(args: &[String]) -> io::Result<()> {
             let spec_verify = args.iter().any(|a| a == "--spec-verify");
             let spec_bench = args.iter().any(|a| a == "--spec-bench");
             let lookup_bench = args.iter().any(|a| a == "--lookup-bench");
+            let ms_mtp_bench = args.iter().any(|a| a == "--ms-mtp-bench");
             let pp_len = flag("--pp-len", 256);
             let prompt_bytes = std::fs::read(path(3))?;
             let prompt: Vec<u32> = prompt_bytes.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
@@ -1637,6 +1638,193 @@ pub fn command(args: &[String]) -> io::Result<()> {
                     total_acc as f64 / passes.max(1) as f64,
                     ws_rate / d0_rate,
                 );
+                return Ok(());
+            }
+            if ms_mtp_bench {
+                if !m.has_head() {
+                    return Err(io::Error::other("pass --head /path/to/mtp.gguf (or --mtp default) for --ms-mtp-bench"));
+                }
+                let draft = flag("--draft", 3).min(4);
+                let prefix = &prompt[..fork_len.min(prompt.len().saturating_sub(64))];
+                let base0 = prefix.len().next_multiple_of(4);
+                let cap_per = ((m.ctx.saturating_sub(base0)) / n_agents) & !3;
+                let slots: Vec<usize> = (0..n_agents).collect();
+                let seed_toks: Vec<u32> = (0..n_agents)
+                    .map(|i| prompt[(prefix.len() + i * 17) % prompt.len()])
+                    .collect();
+
+                // 0. Throwaway warmup (builds Reel & warms caches) before clean baseline/MTP forks.
+                m.reset();
+                if !prefix.is_empty() {
+                    m.batch(prefix, false)?;
+                    for i in 0..n_agents {
+                        m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                    }
+                } else {
+                    for i in 0..n_agents {
+                        m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                    }
+                }
+                for _ in 0..4 {
+                    let slices: Vec<&[u32]> = seed_toks.iter().map(std::slice::from_ref).collect();
+                    let _ = m.multislot_verify(&slots, &slices, true)?;
+                }
+
+                // 1. Baseline: lockstep d=0 (N=2, B=2), clean fork + committed prime token.
+                m.reset();
+                if !prefix.is_empty() {
+                    m.batch(prefix, false)?;
+                    for i in 0..n_agents {
+                        m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                    }
+                } else {
+                    for i in 0..n_agents {
+                        m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                    }
+                }
+                let mut cur = seed_toks.clone();
+                let mut d0_toks: Vec<Vec<u32>> = cur.iter().map(|&t| vec![t]).collect();
+                {
+                    let slices: Vec<&[u32]> = cur.iter().map(std::slice::from_ref).collect();
+                    let (_, ids) = m.multislot_verify(&slots, &slices, true)?;
+                    for i in 0..n_agents {
+                        m.multislot_commit(i, &[cur[i]]);
+                        cur[i] = ids[i];
+                        d0_toks[i].push(ids[i]);
+                    }
+                }
+                let t_d0 = Instant::now();
+                for _ in 0..gen_tokens {
+                    let slices: Vec<&[u32]> = cur.iter().map(std::slice::from_ref).collect();
+                    let (_, ids) = m.multislot_verify(&slots, &slices, true)?;
+                    for i in 0..n_agents {
+                        m.multislot_commit(i, &[cur[i]]);
+                        cur[i] = ids[i];
+                        d0_toks[i].push(ids[i]);
+                    }
+                }
+                let dt_d0 = t_d0.elapsed().as_secs_f64();
+                let d0_rate = (n_agents * gen_tokens) as f64 / dt_d0;
+
+                // 2. QoS MTP: slot 0 (`main`) drafts `draft` tokens via `Head`, side slots stay d=0.
+                m.reset();
+                if !prefix.is_empty() {
+                    m.batch(prefix, false)?;
+                    for i in 0..n_agents {
+                        m.multislot_fork_from_live(i, base0 + i * cap_per, cap_per)?;
+                    }
+                } else {
+                    for i in 0..n_agents {
+                        m.multislot_reset_slot(i, i * cap_per, cap_per)?;
+                    }
+                }
+                let mut cur_s = seed_toks.clone();
+                let mut out_s: Vec<Vec<u32>> = cur_s.iter().map(|&t| vec![t]).collect();
+                let mut main_pos_before = prefix.len();
+                let (mut passes, mut main_kept, mut main_drafted) = (0usize, 0usize, 0usize);
+                let (mut main_acc_sum, mut side_acc_sum) = (0usize, 0usize);
+                let mut t_head_sum = 0.0f64;
+                // Same committed prime token as d=0; primes main's head.last with zero state drift.
+                let mut main_drafts: Vec<u32> = {
+                    let slices: Vec<&[u32]> = cur_s.iter().map(std::slice::from_ref).collect();
+                    let (_, ids) = m.multislot_verify(&slots, &slices, true)?;
+                    let accepted0 = vec![cur_s[0]];
+                    m.multislot_commit(0, &accepted0);
+                    out_s[0].push(ids[0]);
+                    cur_s[0] = ids[0];
+                    for i in 1..n_agents {
+                        m.multislot_commit(i, &[cur_s[i]]);
+                        cur_s[i] = ids[i];
+                        out_s[i].push(ids[i]);
+                    }
+                    let d = m.multislot_draft_main(main_pos_before, &accepted0, cur_s[0], draft)?;
+                    main_pos_before += 1;
+                    d
+                };
+                let t_mtp = Instant::now();
+                while out_s[0].len() <= gen_tokens + 1 {
+                    let mut main_slice = Vec::with_capacity(1 + main_drafts.len());
+                    main_slice.push(cur_s[0]);
+                    main_slice.extend_from_slice(&main_drafts);
+                    let mut bufs: Vec<Vec<u32>> = Vec::with_capacity(n_agents);
+                    bufs.push(main_slice);
+                    for i in 1..n_agents {
+                        bufs.push(vec![cur_s[i]]);
+                    }
+                    let refs: Vec<&[u32]> = bufs.iter().map(|v| v.as_slice()).collect();
+                    let (_, ids) = m.multislot_verify(&slots, &refs, true)?;
+                    passes += 1;
+                    // Check main drafts sequentially against verified argmax ids.
+                    let mut acc_main = 1usize;
+                    let mut off = 0usize;
+                    while acc_main <= main_drafts.len() && ids[acc_main - 1] == main_drafts[acc_main - 1] {
+                        acc_main += 1;
+                    }
+                    let next_main = ids[acc_main - 1];
+                    let accepted_main = bufs[0][..acc_main].to_vec();
+                    m.multislot_commit(0, &accepted_main);
+                    for &tok in &accepted_main[1..] {
+                        out_s[0].push(tok);
+                    }
+                    if out_s[0].len() <= gen_tokens + 1 {
+                        out_s[0].push(next_main);
+                    }
+                    main_drafted += main_drafts.len();
+                    main_kept += acc_main - 1;
+                    main_acc_sum += acc_main;
+                    off += bufs[0].len();
+                    for i in 1..n_agents {
+                        m.multislot_commit(i, &[cur_s[i]]);
+                        cur_s[i] = ids[off];
+                        out_s[i].push(ids[off]);
+                        side_acc_sum += 1;
+                        off += 1;
+                    }
+                    cur_s[0] = next_main;
+                    if out_s[0].len() > gen_tokens + 1 {
+                        break;
+                    }
+                    let th = Instant::now();
+                    main_drafts = m.multislot_draft_main(main_pos_before, &accepted_main, next_main, draft)?;
+                    t_head_sum += th.elapsed().as_secs_f64();
+                    main_pos_before += acc_main;
+                }
+                let dt_mtp = t_mtp.elapsed().as_secs_f64();
+                let main_gen = out_s[0].len() - 2;
+                let side_gen = (1..n_agents).map(|i| out_s[i].len() - 2).sum::<usize>();
+                let mtp_rate = (main_gen + side_gen) as f64 / dt_mtp;
+                let main_rate = main_gen as f64 / dt_mtp;
+                let side_rate = side_gen as f64 / dt_mtp;
+                let cmp_main = main_gen.min(gen_tokens);
+                let exact_main = d0_toks[0][..=cmp_main + 1] == out_s[0][..=cmp_main + 1];
+                let exact_side = (1..n_agents).all(|i| {
+                    let c = (out_s[i].len() - 2).min(gen_tokens);
+                    d0_toks[i][..=c + 1] == out_s[i][..=c + 1]
+                });
+                if !exact_main {
+                    if let Some((p, (a, b))) = d0_toks[0][..=cmp_main + 1].iter().zip(&out_s[0][..=cmp_main + 1]).enumerate().find(|(_, (a, b))| a != b) {
+                        println!("  MISMATCH main tok {p}: d0={a} mtp={b}");
+                    }
+                }
+                for i in 1..n_agents {
+                    let c = (out_s[i].len() - 2).min(gen_tokens);
+                    if let Some((p, (a, b))) = d0_toks[i][..=c + 1].iter().zip(&out_s[i][..=c + 1]).enumerate().find(|(_, (a, b))| a != b) {
+                        println!("  MISMATCH side {i} tok {p}: d0={a} mtp={b}");
+                    }
+                }
+                println!("ms-mtp-bench: agents={n_agents} main_d={draft} side_d=0 fork={fork_len}");
+                println!(
+                    "  d=0 lockstep: {dt_d0:.3}s ({:.2} ms/pass) = {d0_rate:.2} tok/s total ({:.2} tok/s/slot)",
+                    dt_d0 * 1000.0 / gen_tokens as f64,
+                    d0_rate / n_agents as f64,
+                );
+                println!(
+                    "  main MTP+def: {dt_mtp:.3}s ({passes} passes, {:.2} ms/pass, head {:.2} ms/pass) = {mtp_rate:.2} tok/s total (main={main_rate:.2}, side={side_rate:.2}) | main_acc={:.2}/pass (kept {main_kept}/{main_drafted}) | exact_main={exact_main} exact_side={exact_side}",
+                    dt_mtp * 1000.0 / passes.max(1) as f64,
+                    t_head_sum * 1000.0 / passes.max(1) as f64,
+                    main_acc_sum as f64 / passes.max(1) as f64,
+                );
+                let _ = side_acc_sum;
                 return Ok(());
             }
             let cap_per = if verify_exact {
