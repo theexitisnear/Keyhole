@@ -720,7 +720,7 @@ fn write_slot_finish(ls: &mut LiveSlot, model_name: &str, start: u32, reason: &s
                     (
                         "usage",
                         object([
-                            ("input_tokens", ls.prompt.len().into()),
+                            ("input_tokens", ls.prompt.len().saturating_sub(ls.kept_tokens).into()),
                             ("output_tokens", ls.generated.into()),
                             ("cache_read_input_tokens", ls.kept_tokens.into()),
                         ]),
@@ -810,7 +810,7 @@ fn write_slot_finish(ls: &mut LiveSlot, model_name: &str, start: u32, reason: &s
                     (
                         "usage",
                         object([
-                            ("input_tokens", ls.prompt.len().into()),
+                            ("input_tokens", ls.prompt.len().saturating_sub(ls.kept_tokens).into()),
                             ("output_tokens", ls.generated.into()),
                             ("cache_read_input_tokens", ls.kept_tokens.into()),
                         ]),
@@ -855,6 +855,7 @@ impl super::Server {
         let mut free_slots: Vec<usize> = (0..n_slots).rev().collect();
         let mut slot_cache: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
         let mut active: Vec<LiveSlot> = Vec::with_capacity(n_slots);
+        let mut waiting_aside: Vec<super::door::Asked> = Vec::new();
         let mut next_id: u64 = 1;
         let mut last_snap = Instant::now();
         let mut agg_tokens = 0usize;
@@ -938,7 +939,11 @@ impl super::Server {
             }
 
             // Pull waiting HTTP requests without blocking when slots are active.
-            let incoming = if active.is_empty() {
+            // Prioritize any deferred aside request once slot 0 has committed its deferred DeltaNet state.
+            let slot0_clean = !active.iter().any(|x| x.slot == 0) || self.m.multislot_slot_prev_acc(0) == 0;
+            let incoming = if !waiting_aside.is_empty() && slot0_clean {
+                Some(waiting_aside.remove(0))
+            } else if active.is_empty() {
                 door.set_busy(false);
                 Some(door.next())
             } else {
@@ -1074,10 +1079,57 @@ impl super::Server {
                         let created = super::http::now();
 
                         // 1. Live CoW KV fork from an active parent OR idle cached slot 0 when prefix matches exactly.
+                        // If a live-fork aside arrives while `slot 0` is mid-MTP with uncommitted deferred DeltaNet state,
+                        // hold it for ~1 tick (suppressing main's draft for that single step) so the fork hits O(1) CoW cleanly.
+                        if asked.hints.aside
+                            && asked.hints.fork == ForkMode::Live
+                            && active.iter().any(|x| x.slot == 0)
+                            && self.m.multislot_slot_prev_acc(0) > 0
+                        {
+                            waiting_aside.push(asked);
+                            continue;
+                        }
+                        let aside_delta_prompt: Option<Vec<(String, String)>> = b.get("keyhole_aside_delta").and_then(|v| match v {
+                            Json::Array(arr) => {
+                                let mut out = Vec::with_capacity(arr.len());
+                                for item in arr {
+                                    let role = item.get("role").and_then(Json::str).unwrap_or("user");
+                                    let text = item.get("text").and_then(Json::str).unwrap_or("");
+                                    if !text.is_empty() {
+                                        out.push((role.to_string(), text.to_string()));
+                                    }
+                                }
+                                (!out.is_empty()).then_some(out)
+                            }
+                            _ => None,
+                        });
+                        let encode_aside_delta = |tok: &crate::tokenizer::Tokenizer, parent_active: bool, turns: &[(String, String)], max_len: usize| -> Vec<u32> {
+                            let mut toks = Vec::new();
+                            let close = if parent_active { "\n</think>\n<|im_end|>\n" } else { "\n" };
+                            toks.extend(tok.encode(close));
+                            for (role, text) in turns {
+                                let rname = if role == "assistant" { "assistant" } else { "user" };
+                                toks.extend(tok.encode(&format!("<|im_start|>{rname}\n")));
+                                toks.extend(tok.encode_text(text));
+                                toks.extend(tok.encode("<|im_end|>\n"));
+                            }
+                            toks.extend(tok.encode("<|im_start|>assistant\n"));
+                            if toks.len() > max_len && max_len > 64 {
+                                let keep = max_len - 32;
+                                let mut trimmed = tok.encode(if parent_active { "\n</think>\n<|im_end|>\n<|im_start|>user\n" } else { "\n<|im_start|>user\n" });
+                                let start = toks.len().saturating_sub(keep);
+                                trimmed.extend_from_slice(&toks[start..]);
+                                trimmed
+                            } else {
+                                toks
+                            }
+                        };
                         let mut parent_id = None;
                         let mut cow_tokens = 0usize;
                         let mut kept_tokens = 0usize;
                         let mut delta_start = 0usize;
+                        let mut override_delta: Option<Vec<u32>> = None;
+                        let mut parent_history_opt: Option<Vec<u32>> = None;
                         if asked.hints.fork == ForkMode::Live {
                             if let Some(pref) = asked.hints.parent.as_deref() {
                                 let parent = if pref == "active" {
@@ -1090,25 +1142,48 @@ impl super::Server {
                                     if p_pos == p.prompt.len()
                                         && p.prompt.len() <= r.prompt.len()
                                         && r.prompt.starts_with(&p.prompt)
+                                        && r.prompt.len().saturating_sub(p_pos) < cap
                                         && self.m.multislot_fork_slot_live(p.slot, slot, base_pos, cap).is_ok()
                                     {
                                         parent_id = Some(p.id);
                                         cow_tokens = p_pos;
                                         kept_tokens = p_pos;
                                         delta_start = p_pos;
+                                    } else if let Some(turns) = aside_delta_prompt.as_deref() {
+                                        if p_pos > 0
+                                            && self.m.multislot_slot_prev_acc(p.slot) == 0
+                                            && self.m.multislot_fork_slot_live(p.slot, slot, base_pos, cap).is_ok()
+                                        {
+                                            let dt = encode_aside_delta(&self.tok, true, turns, cap.saturating_sub(16));
+                                            parent_id = Some(p.id);
+                                            cow_tokens = p_pos;
+                                            kept_tokens = p_pos;
+                                            parent_history_opt = Some(p.history.clone());
+                                            override_delta = Some(dt);
+                                        }
                                     }
                                 } else if pref == "active" && slot != 0 && free_slots.contains(&0) {
                                     let c0 = &slot_cache[0];
-                                    if !c0.is_empty()
-                                        && c0.len() <= r.prompt.len()
-                                        && r.prompt.starts_with(c0)
-                                        && self.m.multislot_slot_pos(0) == Some(c0.len())
-                                        && self.m.multislot_fork_slot_live(0, slot, base_pos, cap).is_ok()
-                                    {
-                                        parent_id = Some(0);
-                                        cow_tokens = c0.len();
-                                        kept_tokens = c0.len();
-                                        delta_start = c0.len();
+                                    if !c0.is_empty() && self.m.multislot_slot_pos(0) == Some(c0.len()) {
+                                        if c0.len() <= r.prompt.len()
+                                            && r.prompt.starts_with(c0)
+                                            && r.prompt.len().saturating_sub(c0.len()) < cap
+                                            && self.m.multislot_fork_slot_live(0, slot, base_pos, cap).is_ok()
+                                        {
+                                            parent_id = Some(0);
+                                            cow_tokens = c0.len();
+                                            kept_tokens = c0.len();
+                                            delta_start = c0.len();
+                                        } else if let Some(turns) = aside_delta_prompt.as_deref() {
+                                            if self.m.multislot_fork_slot_live(0, slot, base_pos, cap).is_ok() {
+                                                let dt = encode_aside_delta(&self.tok, false, turns, cap.saturating_sub(16));
+                                                parent_id = Some(0);
+                                                cow_tokens = c0.len();
+                                                kept_tokens = c0.len();
+                                                parent_history_opt = Some(c0.clone());
+                                                override_delta = Some(dt);
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -1116,7 +1191,12 @@ impl super::Server {
                         // 2. Otherwise reuse this slot's exact KV prefix cache if r.prompt strictly extends it!
                         if parent_id.is_none() {
                             if r.prompt.len() >= cap {
-                                let _ = client.refuse(&super::wire::Refusal::new(400, format!("prompt ({}) exceeds slot max_ctx ({cap})", r.prompt.len())));
+                                let (status, msg) = if asked.hints.aside && asked.hints.fork == ForkMode::Live {
+                                    (409, "no live parent prefix cached for shared chat".to_string())
+                                } else {
+                                    (400, format!("prompt ({}) exceeds slot max_ctx ({cap})", r.prompt.len()))
+                                };
+                                let _ = client.refuse(&super::wire::Refusal::new(status, msg));
                                 free_slots.push(slot);
                                 continue;
                             }
@@ -1165,7 +1245,7 @@ impl super::Server {
                                             (
                                                 "usage",
                                                 object([
-                                                    ("input_tokens", r.prompt.len().into()),
+                                                    ("input_tokens", r.prompt.len().saturating_sub(kept_tokens).into()),
                                                     ("output_tokens", 0usize.into()),
                                                     ("cache_read_input_tokens", kept_tokens.into()),
                                                 ]),
@@ -1179,17 +1259,24 @@ impl super::Server {
                                 }
                             }
                         }
-                        let pending_pp = if delta_start < r.prompt.len() {
-                            r.prompt[delta_start..].to_vec()
+                        let (prompt_full, pending_pp) = if let Some(dt) = override_delta {
+                            let mut full = parent_history_opt.unwrap_or_default();
+                            full.extend_from_slice(&dt);
+                            (full, dt)
                         } else {
-                            vec![]
+                            let pp = if delta_start < r.prompt.len() {
+                                r.prompt[delta_start..].to_vec()
+                            } else {
+                                vec![]
+                            };
+                            (r.prompt, pp)
                         };
                         // Always bound max_tokens against the FULL logical prompt length (not pending_pp),
                         // otherwise KV cache reuse could let a slot step past `cap`.
-                        let used_private = if parent_id.is_some() { pending_pp.len() } else { r.prompt.len() };
+                        let used_private = if parent_id.is_some() { pending_pp.len() } else { prompt_full.len() };
                         let max_tokens = r.limit.min(cap.saturating_sub(used_private).max(1));
-                        let reader = self.format.reader(&self.tok, &r.tools, &r.prompt);
-                        let history = r.prompt.clone();
+                        let reader = self.format.reader(&self.tok, &r.tools, &prompt_full);
+                        let history = prompt_full.clone();
                         active.push(LiveSlot {
                             id,
                             slot,
@@ -1205,7 +1292,7 @@ impl super::Server {
                             kept_tokens,
                             base_pos,
                             cap,
-                            prompt: r.prompt,
+                            prompt: prompt_full,
                             history,
                             pending_pp,
                             last_token: None,
@@ -1284,7 +1371,7 @@ impl super::Server {
             tg_indices.sort_by_key(|&i| active[i].slot);
             let tg_slots: Vec<usize> = tg_indices.iter().map(|&i| active[i].slot).collect();
             let main_first = use_verify && tg_slots[0] == 0;
-            let main_draft_sent = if main_first {
+            let main_draft_sent = if main_first && waiting_aside.is_empty() {
                 let ls0 = &active[tg_indices[0]];
                 if ls0.generated + 1 < ls0.max_tokens { ls0.main_draft } else { None }
             } else {
