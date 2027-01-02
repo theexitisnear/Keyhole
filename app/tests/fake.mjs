@@ -51,6 +51,9 @@ export async function engine(at = 0, loads = null) {
                 if (process.env.FAKE_SAVED) (await import("node:fs")).appendFileSync(process.env.FAKE_SAVED, raw + "\n");
                 return res.end(JSON.stringify(req.url === "/keyhole/saved" ? { saved: JSON.parse(raw).gb > 0 } : { forgotten: true }));
             }
+            if (req.method === "GET" && req.url === "/v1/slots") {
+                return res.writeHead(404).end();
+            }
             const body = JSON.parse(raw), whole = Math.ceil(JSON.stringify([body.system, body.tools, body.messages]).length / 4);
             const head = JSON.stringify(body.messages[0]), held = head === edge.head ? edge : { head, cut: 0, left: 0 }; // another start: nothing of it is in a short form
             let tokens = whole - held.cut, made;

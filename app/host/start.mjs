@@ -96,6 +96,19 @@ export async function start(opts) {
     // call that names such a page; allow.mjs).
     const looks = opts.look === undefined ? browser({ home: path.join(path.dirname(opts.chats), "browser") }) : opts.look;
     h.env.look = looks && { there: looks.there, page: looks.look, base: () => h.preview.base, closed: () => h.previewNetwork !== true, servers: () => serversOf(h) };
+    h.env.engineOrigin = h.engine?.origin ?? "";
+    // True once the engine answers 200 on GET /v1/slots (KEYHOLE_AGENTS >= 2); unlocks the Agent tool.
+    h.multislotOn = false;
+    h.multislot = () => h.multislotOn === true;
+    const probeSlots = async () => {
+        if (!h.engine?.origin) return;
+        try {
+            const r = await fetch(`${h.engine.origin}/v1/slots`);
+            h.multislotOn = r.ok;
+        } catch { h.multislotOn = false; }
+    };
+    probeSlots();
+    setInterval(() => !h.multislotOn && h.ready && probeSlots(), 5000).unref?.();
     h.looking = () => h.env.look?.there === true && h.env.sees === true;
     h.mine = async a => (local(a) ? (await serversOf(h)).filter(s => s.mine).map(s => s.port) : []);
     // Whether the model is offered the tool Skill and told the skills' names: the app's setting "Let the model pick

@@ -7,6 +7,7 @@ import { glob, grep } from "./find.mjs";
 import { SCREENS, WIDTHS, look } from "./look.mjs";
 import { read } from "./read.mjs";
 import { VIEWS, show } from "./show.mjs";
+import { subagent } from "./subagent.mjs";
 import { page, search } from "./web.mjs";
 
 /** Within a site a page's redirects are followed; one to another site ends the call, and the call the model
@@ -72,5 +73,9 @@ export const TOOLS = {
     // Offered while the app's setting "Let the model pick skills" is on (host/skills.mjs); the system text lists them.
     Skill: { description: "Load a skill the system text lists, by its name: instructions to follow for the request.",
         properties: { name: { type: "string" } }, required: ["name"], run: (a, env) => env.skill(String(a.name ?? "")) },
+    // Offered automatically when the running engine exposes concurrent slots (`GET /v1/slots`, KEYHOLE_AGENTS >= 2).
+    Agent: { description: "Delegate a focused sub-task to an ephemeral sub-agent running on a separate engine slot. Set fork to live to reuse the parent context or clean for an isolated slot.",
+        properties: { task: { type: "string" }, max_ctx: { type: "integer" }, max_tokens: { type: "integer" }, fork: { type: "string", enum: ["clean", "live"] } },
+        required: ["task"], run: subagent },
 };
 export const DECLARED = Object.entries(TOOLS).map(([name, t]) => ({ name, description: t.description, input_schema: { type: "object", properties: t.properties, required: t.required } }));

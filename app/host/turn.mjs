@@ -243,7 +243,7 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
         tally.calls[kind] = (tally.calls[kind] ?? 0) + 1;
         if (call.name !== "Write") elsewhere(); // a Write behind it is no next part of the file the last one wrote
         if (signal.aborted) return failed("stopped by the user before it ran", "denied");
-        if ((!TOOLS[call.name] && !own) || (call.name === "Show" && !h.showing()) || (call.name === "Look" && !h.looking?.()) || (call.name === "Skill" && !h.picking?.())) return failed(`no such tool: ${call.name}`);
+        if ((!TOOLS[call.name] && !own) || (call.name === "Show" && !h.showing()) || (call.name === "Look" && !h.looking?.()) || (call.name === "Skill" && !h.picking?.()) || (call.name === "Agent" && !h.multislot?.())) return failed(`no such tool: ${call.name}`);
         if (call.name === "Show" && reply.shown) return failed("Show puts one file or page before the user a reply: the first one of this reply is shown, this one is not");
         // Not JSON and not cut by the limit: the model wrote it so, or the engine ended it so because a value held the
         // call format's own closing tag with a tag after it, where a value cannot be told from its end (results/clients.md,
