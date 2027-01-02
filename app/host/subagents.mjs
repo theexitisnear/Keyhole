@@ -38,6 +38,8 @@ export function subagents({ update, maxConcurrent = () => 3 }) {
         truncated: j.truncated,
         maxCtx: j.maxCtx,
         state: j.state,
+        since: j.since,
+        ms: j.ms,
     });
 
     const format = (j, { includeReasoning = false } = {}) => {
@@ -206,6 +208,16 @@ export function subagents({ update, maxConcurrent = () => 3 }) {
 
         runningFor(chat) {
             return [...all.values()].filter(j => j.chat === chat && (j.state === "running" || j.state === "queued"));
+        },
+
+        /** Waits until all running/queued sub-agents of `chat` finish (or `signal` aborts). */
+        async waitAll(chat, signal) {
+            while (!signal?.aborted) {
+                const active = this.runningFor(chat);
+                if (!active.length) return;
+                const aborted = new Promise(resolve => signal?.addEventListener("abort", resolve, { once: true }));
+                await Promise.race([Promise.all(active.map(j => j.done)), aborted]);
+            }
         },
 
         async stopChat(chat, engineOrigin) {

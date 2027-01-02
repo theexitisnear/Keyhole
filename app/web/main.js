@@ -6,7 +6,7 @@ import { apply, call, listen } from "./state.js";
 import { drawAgain } from "./ui/again.js";
 import { composer, drawComposer, focusBox } from "./ui/composer.js";
 import { el } from "./ui/dom.js";
-import { forget, jobWords, running, seconds } from "./ui/items.js";
+import { forget, jobWords, running, seconds, subWords } from "./ui/items.js";
 import { drawLine, soon } from "./ui/line.js";
 import { change, chatHead, drawHead, drawLog, log, place, runningRows, strips, trim } from "./ui/log.js";
 import { divider, heard, live, pane, unsaved } from "./pane/pane.js";
@@ -100,7 +100,7 @@ function on(e) {
         if (e.type === "patch" && e.patch.state) e.patch.state === "running" ? running.set(st.chat.items[n].id, Date.now()) : running.delete(st.chat.items[n].id); // a call's start, kept while it runs
         if (e.type === "again") forget(n);
         const keys = e.type === "patch" ? Object.keys(e.patch).sort().join() : "";
-        const how = e.type === "delta" ? "grew" : keys === "end" ? "end" : (keys === "result,sub" || keys === "result") && st.chat.items[n].name === "Agent" ? "sub" : "whole";
+        const how = e.type === "delta" ? "grew" : keys === "end" ? "end" : (keys === "result,sub" || keys === "result" || keys === "sub") && st.chat.items[n].name === "Agent" ? "sub" : "whole";
         touch(n, how);
         if (asking) said.textContent = "The model asks for your permission.";
         return soon();
@@ -136,7 +136,11 @@ setInterval(() => {
     drawScreens();
     drawSide();
     for (const node of rows) node.querySelector(".went").textContent = seconds({ id: node.dataset.id });
-    for (const node of jobs) { const job = st.chat.items.find(i => i.id === node.dataset.id)?.job; if (job) node.querySelector(".went").textContent = jobWords(job); } // a background job's seconds
+    for (const node of jobs) {
+        const it = st.chat.items.find(i => i.id === node.dataset.id);
+        if (it?.job) node.querySelector(".went").textContent = jobWords(it.job);
+        else if (it?.name === "Agent" && it?.sub) node.querySelector(".went").textContent = subWords(it.sub);
+    }
 }, 1000);
 setInterval(() => page.state.busy && drawLine(), 250);
 let slotsShown = 0;

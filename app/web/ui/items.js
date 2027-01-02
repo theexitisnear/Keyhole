@@ -48,10 +48,17 @@ export const jobWords = job => {
     return { running: `running ${s}`, ended: `exit ${job.code ?? "?"} · ${s}`, stopped: `stopped · ${s}`, gone: "ended with the app" }[job.state] ?? job.state;
 };
 const jobKind = job => (job.state === "running" ? "running" : job.state === "ended" ? (job.code === 0 ? "done" : "error") : "stopped");
+export const subWords = sub => {
+    const ms = sub.state === "running" ? (sub.since ? Date.now() - sub.since : null) : (sub.ms || null);
+    const s = ms != null ? `${Math.max(0, Math.round(ms / 1000))} s` : "";
+    return { running: s ? `running ${s}` : "running", queued: "queued", stopped: s ? `stopped · ${s}` : "stopped", error: "failed", done: s ? `done · ${s}` : "done" }[sub.state] ?? sub.state;
+};
+const subKind = sub => ({ running: "running", queued: "running", stopped: "stopped", error: "error", done: "done" }[sub.state] ?? "done");
 function outcome(item) {
     const result = item.result ?? "";
     if (item.state === "running") return seconds(item);
     if (item.job && item.state === "done") return jobWords(item.job);
+    if (item.name === "Agent" && item.sub && item.state === "done") return subWords(item.sub);
     if (item.state !== "done") return { writing: "writing", waiting: "next", asking: "asks you", error: "failed", denied: "not run" }[item.state];
     if (item.undone) return "undone";
     if (item.diff) { const lines = difference(item.diff); return `+${lines.filter(l => l[0] === "+").length} −${lines.filter(l => l[0] === "-").length}`; }
@@ -173,8 +180,9 @@ function call(item, n) {
     }
     const verb = item.name.startsWith("mcp__") ? "MCP" : VERBS[item.name] ?? item.name;
     const shown = aboutShown(item.name, a);
+    const wentKind = item.job && item.state === "done" ? jobKind(item.job) : item.name === "Agent" && item.sub && item.state === "done" ? subKind(item.sub) : item.state;
     const line = [el("span", { class: "verb", "data-verb": verb }, verb), el("span", { class: "about", title: shown.title }, exact(shown.text)),
-        el("span", { class: "went " + (item.job && item.state === "done" ? jobKind(item.job) : item.state) + (item.undone ? " undone" : "") }, outcome(item)), opener(item)];
+        el("span", { class: "went " + wentKind + (item.undone ? " undone" : "") }, outcome(item)), opener(item)];
     // Open by itself: a question, a failure, a command while it runs (in the background too), a file while the model writes it.
     const live = item.job?.state === "running" || (item.name === "Agent" && (item.sub?.state === "running" || item.sub?.state === "queued"));
     const open = asking || item.state === "error" || live || (item.state === "running" && (item.name === "Bash" || item.name === "Agent")) || (item.state === "writing" && (item.name === "Write" || item.name === "Edit"));
@@ -247,7 +255,13 @@ export function patchSub(node, item) {
     if (item?.name !== "Agent" || !item.sub) return false;
     const card = node?.querySelector?.(".sub-card");
     if (!card) return false;
-    node.classList.toggle("job-live", item.sub.state === "running" || item.sub.state === "queued");
+    const active = item.sub.state === "running" || item.sub.state === "queued";
+    node.classList.toggle("job-live", active);
+    const went = node.querySelector(".went");
+    if (went && item.state === "done") {
+        went.className = "went " + subKind(item.sub) + (item.undone ? " undone" : "");
+        put(went, subWords(item.sub));
+    }
     updateSubCard(card, item.sub);
     return true;
 }

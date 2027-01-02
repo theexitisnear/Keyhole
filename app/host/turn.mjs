@@ -383,7 +383,7 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
             await mcp.prepare(signal); // the MCP servers switched on: started where they are not running, and what is offered of them
             h.resystem?.(); // a skill installed since the last turn, where the model is told of them (start.mjs)
             if (signal.aborted) throw new Error("stopped");
-            for (let cuts = 0; ;) {
+            for (let cuts = 0, waitedSubs = 0; ;) {
                 const room = await fit(signal), content = [];
                 let stop;
                 try {
@@ -402,6 +402,18 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
                 if (said.length) push("assistant", said);
                 const calls = content.filter(b => b?.type === "tool_use");
                 if (!calls.length) {
+                    const activeSubs = h.subagents?.runningFor(h.chat.id) ?? [];
+                    if (activeSubs.length && !signal.aborted && waitedSubs < 3) {
+                        waitedSubs++;
+                        const waitN = tell.add({ t: "note", kind: "sub", state: "running", text: `Waiting for ${activeSubs.length} background sub-agent${activeSubs.length === 1 ? "" : "s"} to finish…` });
+                        await h.subagents.waitAll(h.chat.id, signal);
+                        if (signal.aborted) { tell.patch(waitN, { state: "done", text: "Stopped while waiting for sub-agents." }); throw new Error("stopped"); }
+                        const doneText = h.subagents.told(h.chat.id) || "All background sub-agents finished.";
+                        tell.patch(waitN, { state: "done", text: "Background sub-agents finished." });
+                        push("user", [{ type: "text", text: doneText }]);
+                        chats.save();
+                        continue;
+                    }
                     if (stop === "max_tokens") tell.note("cut", "The reply reached its length limit. Say “go on” to have it continue.");
                     else if (!said.some(b => b.type === "text")) tell.note("cut", "The model ended its reply without an answer.");
                     break;
@@ -428,8 +440,15 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
             tally.how = signal.aborted ? "stopped" : "failed";
             if (signal.aborted) tell.note("stopped", "Stopped.");
             else {
-                h.log(`turn: it failed (${beneath(e)})`);
-                tell.note("error", broke(e) ? `The engine does not answer. If it has stopped, ${h.app ? "start it again on the Engine screen" : "close this window and launch again"}.` : e.message);
+                const detail = beneath(e);
+                const protoErr = /HPE_|HTTP\/1\.1 protocol/i.test(detail);
+                h.log(`turn: it failed (${detail})`);
+                tell.note("error", protoErr
+                    ? `The engine sent a malformed HTTP stream (${detail}). Sub-agents launched in this turn were stopped.`
+                    : broke(e) ? `The engine does not answer. If it has stopped, ${h.app ? "start it again on the Engine screen" : "close this window and launch again"}.` : e.message);
+            }
+            if (h.subagents?.runningFor(h.chat.id).length) {
+                await h.subagents.stopChat(h.chat.id, h.engine?.origin);
             }
         } finally {
             // The turn's end, whatever comes of its last save or its lines: the host is no longer busy, and the next

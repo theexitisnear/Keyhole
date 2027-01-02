@@ -228,11 +228,11 @@ export const ADVANCED = {
         choices: [["0", "Auto (PC slot limit)"], ["2048", "2,048 tokens"], ["3072", "3,072 tokens"], ["4096", "4,096 tokens"], ["6144", "6,144 tokens"], ["8192", "8,192 tokens"], ["10240", "10,240 tokens"], ["12288", "12,288 tokens"], ["16384", "16,384 tokens"], ["20480", "20,480 tokens"], ["24576", "24,576 tokens"], ["32768", "32,768 tokens"], ["49152", "49,152 tokens"], ["65536", "65,536 tokens"]],
         check: one(["0", "2048", "3072", "4096", "6144", "8192", "10240", "12288", "16384", "20480", "24576", "32768", "49152", "65536"], "the sub-agent context cap"),
         says: "Caps the context size the main agent may assign to each parallel sub-agent (and side question). Lowering takes effect immediately on the next sub-agent; raising above the current slot partition takes effect at the next start (KEYHOLE_SUB_CTX)." },
-    // Maximum concurrent sub-agents (slot 0 is always reserved for the main conversation; engine hard limit is 16 slots = 1 main + 15 sub-agents).
+    // Maximum concurrent sub-agents (slot 0 stays reserved for main; last slot is reserved for side questions when n_slots >= 3).
     maxAgents: { group: "Chat", label: "Max parallel sub-agents", kind: "choice", default: "0", restart: true,
-        choices: [["0", "Auto (PC limit)"], ["1", "1 sub-agent (2 slots)"], ["2", "2 sub-agents (3 slots)"], ["3", "3 sub-agents (4 slots, MTP d=1)"], ["4", "4 sub-agents (5 slots)"], ["5", "5 sub-agents (6 slots)"], ["6", "6 sub-agents (7 slots)"], ["7", "7 sub-agents (8 slots)"], ["8", "8 sub-agents (9 slots)"], ["10", "10 sub-agents (11 slots)"], ["12", "12 sub-agents (13 slots)"], ["15", "15 sub-agents (16 slots max)"]],
-        check: one(["0", "1", "2", "3", "4", "5", "6", "7", "8", "10", "12", "15"], "the max parallel sub-agents"),
-        says: "Caps how many sub-agents run in parallel (slot 0 always stays reserved for the main chat; extras wait in a FIFO queue). Up to 3 sub-agents (4 slots total) keeps main-slot MTP d=1 enabled; 4 to 15 runs d=0 lockstep. Lowering takes effect immediately; raising above the running engine's slot count takes effect at the next start (KEYHOLE_AGENTS)." },
+        choices: [["0", "Auto (PC limit)"], ["1", "1 sub-agent (+main +aside)"], ["2", "2 sub-agents (+main +aside)"], ["3", "3 sub-agents (+main +aside, MTP d=1)"], ["4", "4 sub-agents (+main +aside)"], ["5", "5 sub-agents (+main +aside)"], ["6", "6 sub-agents (+main +aside)"], ["7", "7 sub-agents (+main +aside)"], ["8", "8 sub-agents (+main +aside)"], ["10", "10 sub-agents (+main +aside)"], ["12", "12 sub-agents (+main +aside)"], ["14", "14 sub-agents (16 slots max +aside)"]],
+        check: one(["0", "1", "2", "3", "4", "5", "6", "7", "8", "10", "12", "14", "15"], "the max parallel sub-agents"),
+        says: "Caps how many sub-agents run in parallel (slot 0 stays reserved for main, and the last slot stays reserved for side questions when 3+ slots are open; extras wait in a FIFO queue). Main-slot MTP d=1 stays active whenever the active step uses slots 0..3. Lowering takes effect immediately; raising takes effect at the next start (KEYHOLE_AGENTS)." },
     shed: { group: "Making room", label: "Stale steps leave from", unit: "tokens", min: 0, max: 262144, step: 1024, default: 0, only: ONLY.served, restart: true, check: whole(0, 262144, "the mark"),
         says: "From this many tokens in the prompt on, the engine holds a session's older steps in a short form and reads again what follows them (engine serve --shed). 0, the default: never; a step held short is a step the model no longer sees whole." },
     shedWhole: { group: "Making room", label: "Steps left whole", min: 1, max: 16, by: "2 (4 from 131,072 on)", only: ONLY.served, restart: true, check: whole(1, 16, "the steps left whole"),
@@ -314,7 +314,7 @@ export function launch(set, word, gpu = null) {
     if (s.lan && s.lanKey) env.KEYHOLE_LAN_KEY = s.lanKey;
     if (s.saved != null) env.KEYHOLE_SAVED_GB = s.saved ? String(s.savedGb) : "0"; // in the folder app.mjs names (KEYHOLE_SAVED); 0: none until the setting is on
     if (s.subagentCtx && s.subagentCtx !== "0") env.KEYHOLE_SUB_CTX = String(s.subagentCtx);
-    if (s.maxAgents && s.maxAgents !== "0") env.KEYHOLE_AGENTS = String(Number(s.maxAgents) + 1);
+    if (s.maxAgents && s.maxAgents !== "0") env.KEYHOLE_AGENTS = String(Math.min(16, Number(s.maxAgents) + 2));
     if (s.models) env.KEYHOLE_MODELS = s.models;
     if (s.lora) env.KEYHOLE_LORA = s.lora;
     if (s.lora35) env.KEYHOLE_LORA = s.lora35; // the two never reach one start (ONLY)

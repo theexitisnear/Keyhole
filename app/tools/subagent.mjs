@@ -57,7 +57,7 @@ async function readSseTurn(resp, onChunk) {
 }
 
 async function runLoop({ origin, headers, messages, maxTokens, useTools, runSubTool, signal, onProgress }) {
-    let slotId = "?", finalContent = "", finalReasoning = "", finalFinish = "", totalChunks = 0, stepDone = 1;
+    let slotId = "?", finalContent = "", finalReasoning = "", finalFinish = "", totalChunks = 0, stepDone = 1, badJsonCount = 0;
     const actions = [];
     let lastEmit = 0;
     const emit = (force, st) => {
@@ -99,8 +99,20 @@ async function runLoop({ origin, headers, messages, maxTokens, useTools, runSubT
         for (const c of turn.calls) {
             let args = {};
             try { args = JSON.parse(c.arguments || "{}"); } catch {
-                messages.push({ role: "tool", tool_call_id: c.id, content: "Error: invalid JSON arguments (retry with smaller chunks using mode=create then mode=append and properly escaped JSON)" });
+                badJsonCount++;
                 actions.push(`${c.name} (bad JSON)`);
+                if (badJsonCount >= 3) {
+                    return {
+                        slotId,
+                        step: stepDone,
+                        chunks: totalChunks,
+                        tools: actions,
+                        content: (finalContent.trim() || "Stopped after 3 invalid JSON tool calls. Split large file writes into smaller mode=create / mode=append parts."),
+                        reasoning: finalReasoning,
+                        truncated: false,
+                    };
+                }
+                messages.push({ role: "tool", tool_call_id: c.id, content: "Error: invalid JSON arguments (retry with smaller chunks using mode=create then mode=append and properly escaped JSON)" });
                 continue;
             }
             emit(true, { slotId, step, phase: `running ${c.name}`, chunks: totalChunks, tools: actions, content: finalContent, reasoning: finalReasoning });
