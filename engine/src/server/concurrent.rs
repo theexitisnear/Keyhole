@@ -556,6 +556,7 @@ struct LiveSlot {
     prefilled: bool,
     arrived_at: Instant,
     started_tg: Option<Instant>,
+    tok_s_ema: f64,
     can_cache: bool,
 }
 
@@ -858,8 +859,13 @@ impl super::Server {
         let mut waiting_aside: Vec<super::door::Asked> = Vec::new();
         let mut next_id: u64 = 1;
         let mut last_snap = Instant::now();
-        let mut agg_tokens = 0usize;
-        let mut agg_secs = 0.0f64;
+        let mut agg_ema = 0.0f64;
+        let default_pp_chunk = if self.m.rounds() { 512 } else { 256 };
+        let pp_chunk_tg: usize = std::env::var("KEYHOLE_MS_PP_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(default_pp_chunk);
+        let pp_log = std::env::var_os("KEYHOLE_MS_PP_LOG").is_some_and(|v| v == "1");
         let stops = self.format.stops(&self.tok);
         let coalesce = DEFAULT_COALESCE_FAST;
 
@@ -875,10 +881,14 @@ impl super::Server {
                         "main"
                     };
                     let state = if ls.prefilled { "writing" } else { "reading" };
-                    let tok_s = ls
-                        .started_tg
-                        .map_or(0.0, |t0| ls.generated as f64 / t0.elapsed().as_secs_f64().max(1e-3));
-                    let pos = m.multislot_slot_pos(ls.slot).unwrap_or(ls.prompt.len());
+                    let tok_s = if ls.tok_s_ema > 0.0 {
+                        ls.tok_s_ema
+                    } else {
+                        ls.started_tg
+                            .map_or(0.0, |t0| ls.generated as f64 / t0.elapsed().as_secs_f64().max(1e-3))
+                    };
+                    let raw_pos = m.multislot_slot_pos(ls.slot).unwrap_or(ls.prompt.len());
+                    let pos = raw_pos.saturating_sub(ls.cow_tokens);
                     SlotInfo {
                         id: ls.id,
                         role: role.to_string(),
@@ -937,6 +947,7 @@ impl super::Server {
                     release_slot(&mut free_slots, &mut slot_cache, ls, false);
                 }
             }
+            debug_assert_eq!(free_slots.len() + active.len(), n_slots, "concurrent slot leak detected");
 
             // Pull waiting HTTP requests without blocking when slots are active.
             // Prioritize any deferred aside request once slot 0 has committed its deferred DeltaNet state.
@@ -1070,6 +1081,17 @@ impl super::Server {
                                 continue;
                             }
                         };
+                        // If a live-fork aside arrives while `slot 0` is mid-MTP with uncommitted deferred DeltaNet state,
+                        // hold it for ~1 tick BEFORE removing a free slot from `free_slots` (suppressing main's draft
+                        // for that single step) so the fork hits O(1) CoW cleanly with zero slot leak.
+                        if asked.hints.aside
+                            && asked.hints.fork == ForkMode::Live
+                            && active.iter().any(|x| x.slot == 0)
+                            && self.m.multislot_slot_prev_acc(0) > 0
+                        {
+                            waiting_aside.push(asked);
+                            continue;
+                        }
                         let slot = free_slots.swap_remove(best_pos);
                         let id = next_id;
                         next_id += 1;
@@ -1079,16 +1101,6 @@ impl super::Server {
                         let created = super::http::now();
 
                         // 1. Live CoW KV fork from an active parent OR idle cached slot 0 when prefix matches exactly.
-                        // If a live-fork aside arrives while `slot 0` is mid-MTP with uncommitted deferred DeltaNet state,
-                        // hold it for ~1 tick (suppressing main's draft for that single step) so the fork hits O(1) CoW cleanly.
-                        if asked.hints.aside
-                            && asked.hints.fork == ForkMode::Live
-                            && active.iter().any(|x| x.slot == 0)
-                            && self.m.multislot_slot_prev_acc(0) > 0
-                        {
-                            waiting_aside.push(asked);
-                            continue;
-                        }
                         let aside_delta_prompt: Option<Vec<(String, String)>> = b.get("keyhole_aside_delta").and_then(|v| match v {
                             Json::Array(arr) => {
                                 let mut out = Vec::with_capacity(arr.len());
@@ -1104,25 +1116,37 @@ impl super::Server {
                             _ => None,
                         });
                         let encode_aside_delta = |tok: &crate::tokenizer::Tokenizer, parent_active: bool, turns: &[(String, String)], max_len: usize| -> Vec<u32> {
-                            let mut toks = Vec::new();
-                            let close = if parent_active { "\n</think>\n<|im_end|>\n" } else { "\n" };
-                            toks.extend(tok.encode(close));
+                            // Keep position-0 system prompt untouched for O(1) CoW KV sharing; append a native
+                            // ChatML `system` turn (supported mid-conversation by Qwen4) so the model answers
+                            // read-only without resuming the main chat's tool loop or flagging prompt injection,
+                            // and close thinking cleanly so Qwen4 replies directly in `State::Content`.
+                            const ASIDE_SYS: &str = "<|im_start|>system\nTu es un chat annexe en lecture seule, sans aucun outil disponible. Ne poursuis pas, ne vérifies pas et ne reprends pas les actions du fil principal. Réponds directement et brièvement à la question de l'utilisateur en te basant uniquement sur ce qui est déjà dans la conversation.<|im_end|>\n";
+                            const ASIDE_HEAD_ACTIVE: &str = "\n</think>\n<|im_end|>\n";
+                            const ASIDE_HEAD_IDLE: &str = "\n";
+                            const ASIDE_OPEN: &str = "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+                            let mut body = Vec::new();
                             for (role, text) in turns {
                                 let rname = if role == "assistant" { "assistant" } else { "user" };
-                                toks.extend(tok.encode(&format!("<|im_start|>{rname}\n")));
-                                toks.extend(tok.encode_text(text));
-                                toks.extend(tok.encode("<|im_end|>\n"));
+                                body.extend(tok.encode(&format!("<|im_start|>{rname}\n")));
+                                body.extend(tok.encode_text(text));
+                                body.extend(tok.encode("<|im_end|>\n"));
                             }
-                            toks.extend(tok.encode("<|im_start|>assistant\n"));
-                            if toks.len() > max_len && max_len > 64 {
-                                let keep = max_len - 32;
-                                let mut trimmed = tok.encode(if parent_active { "\n</think>\n<|im_end|>\n<|im_start|>user\n" } else { "\n<|im_start|>user\n" });
-                                let start = toks.len().saturating_sub(keep);
-                                trimmed.extend_from_slice(&toks[start..]);
-                                trimmed
+                            let head = tok.encode(if parent_active { ASIDE_HEAD_ACTIVE } else { ASIDE_HEAD_IDLE });
+                            let sys_turn = tok.encode(ASIDE_SYS);
+                            let open = tok.encode(ASIDE_OPEN);
+                            let fixed = head.len() + sys_turn.len() + open.len();
+                            let mut toks = Vec::with_capacity(fixed + body.len());
+                            toks.extend_from_slice(&head);
+                            toks.extend_from_slice(&sys_turn);
+                            if fixed + body.len() > max_len && max_len > fixed + 64 {
+                                let room = max_len - fixed - 16;
+                                let start = body.len().saturating_sub(room);
+                                toks.extend_from_slice(&body[start..]);
                             } else {
-                                toks
+                                toks.extend_from_slice(&body);
                             }
+                            toks.extend_from_slice(&open);
+                            toks
                         };
                         let mut parent_id = None;
                         let mut cow_tokens = 0usize;
@@ -1259,6 +1283,7 @@ impl super::Server {
                                 }
                             }
                         }
+                        let is_aside_delta = override_delta.is_some();
                         let (prompt_full, pending_pp) = if let Some(dt) = override_delta {
                             let mut full = parent_history_opt.unwrap_or_default();
                             full.extend_from_slice(&dt);
@@ -1275,7 +1300,11 @@ impl super::Server {
                         // otherwise KV cache reuse could let a slot step past `cap`.
                         let used_private = if parent_id.is_some() { pending_pp.len() } else { prompt_full.len() };
                         let max_tokens = r.limit.min(cap.saturating_sub(used_private).max(1));
-                        let reader = self.format.reader(&self.tok, &r.tools, &prompt_full);
+                        let reader = if is_aside_delta {
+                            self.format.reader(&self.tok, &[], &prompt_full)
+                        } else {
+                            self.format.reader(&self.tok, &r.tools, &prompt_full)
+                        };
                         let history = prompt_full.clone();
                         active.push(LiveSlot {
                             id,
@@ -1307,6 +1336,7 @@ impl super::Server {
                             prefilled: false,
                             arrived_at: Instant::now(),
                             started_tg: None,
+                            tok_s_ema: 0.0,
                             can_cache: true,
                         });
                         continue;
@@ -1320,42 +1350,64 @@ impl super::Server {
             }
 
             // Coalesced PP flush when no TG slots are running, or coalesce window elapsed.
+            // When TG slots are active and `KEYHOLE_MS_PP_CHUNK > 0`, cap each slice per tick
+            // so `main` keeps streaming tokens between PP slices instead of stalling for seconds.
             let has_tg = active.iter().any(|ls| ls.prefilled);
             let flush_pp = active.iter().any(|ls| {
                 !ls.prefilled && (!has_tg || ls.arrived_at.elapsed() >= coalesce)
             });
             if flush_pp {
+                let mut budget = if has_tg && pp_chunk_tg > 0 { pp_chunk_tg } else { usize::MAX };
                 let mut pp_slots = Vec::new();
                 let mut pp_slices: Vec<&[u32]> = Vec::new();
-                let mut pp_indices = Vec::new();
+                let mut pp_cuts: Vec<(usize, usize)> = Vec::new();
+                let mut pp_toks = 0usize;
                 for (i, ls) in active.iter().enumerate() {
                     if !ls.prefilled {
-                        let cut = ls.pending_pp.len().saturating_sub(1);
-                        if cut > 0 {
-                            pp_slots.push(ls.slot);
-                            pp_slices.push(&ls.pending_pp[..cut]);
+                        let rem = ls.pending_pp.len().saturating_sub(1);
+                        if rem == 0 {
+                            pp_cuts.push((i, 0));
+                            continue;
                         }
-                        pp_indices.push(i);
+                        if budget == 0 {
+                            continue;
+                        }
+                        let take = rem.min(budget);
+                        pp_slots.push(ls.slot);
+                        pp_slices.push(&ls.pending_pp[..take]);
+                        pp_cuts.push((i, take));
+                        pp_toks += take;
+                        budget = budget.saturating_sub(take);
                     }
                 }
                 if !pp_slots.is_empty() {
+                    let t_pp = Instant::now();
                     if let Err(e) = self.m.multislot_prefill(&pp_slots, &pp_slices) {
                         eprintln!("multislot prefill failed: {e}");
-                        for &i in pp_indices.iter().rev() {
+                        for &(i, _) in pp_cuts.iter().rev() {
                             let ls = active.remove(i);
                             release_slot(&mut free_slots, &mut slot_cache, ls, false);
                         }
                         continue;
                     }
+                    if pp_log {
+                        let ms = t_pp.elapsed().as_secs_f64() * 1e3;
+                        eprintln!("  ms_pp: {} slot(s), {pp_toks} tok in {ms:.1} ms ({:.1} tok/s), has_tg={has_tg}", pp_slots.len(), pp_toks as f64 / (ms / 1e3).max(1e-6));
+                    }
                 }
-                for i in pp_indices {
+                for (i, taken) in pp_cuts {
                     let ls = &mut active[i];
-                    ls.last_token = ls.pending_pp.last().copied().or_else(|| ls.prompt.last().copied());
-                    ls.main_draft = None;
-                    ls.main_pos_before = self.m.multislot_slot_pos(ls.slot).unwrap_or(ls.prompt.len().saturating_sub(1));
-                    ls.pending_pp.clear();
-                    ls.prefilled = true;
-                    ls.started_tg = Some(Instant::now());
+                    if taken > 0 {
+                        ls.pending_pp.drain(..taken);
+                    }
+                    if ls.pending_pp.len() <= 1 {
+                        ls.last_token = ls.pending_pp.last().copied().or_else(|| ls.prompt.last().copied());
+                        ls.main_draft = None;
+                        ls.main_pos_before = self.m.multislot_slot_pos(ls.slot).unwrap_or(ls.prompt.len().saturating_sub(1));
+                        ls.pending_pp.clear();
+                        ls.prefilled = true;
+                        ls.started_tg = Some(Instant::now());
+                    }
                 }
             }
 
@@ -1419,6 +1471,7 @@ impl super::Server {
             };
             let did_verify = use_verify && tg_slots.len() <= 4 && tg_slots.iter().all(|&s| s < 4);
             let mut emitted_total = 0usize;
+            let mut emitted_vec: Vec<(usize, usize)> = Vec::with_capacity(tg_indices.len());
             let mut off = 0usize;
             let mut draft_next_main: Option<(usize, usize, Vec<u32>, u32)> = None;
             let mut done = Vec::new();
@@ -1514,6 +1567,9 @@ impl super::Server {
                     }
                 }
                 emitted_total += emitted_for_ls;
+                if emitted_for_ls > 0 {
+                    emitted_vec.push((i, emitted_for_ls));
+                }
                 if let Some(reason) = finish_reason {
                     if is_main && pushed_draft && self.m.multislot_slot_prev_acc(0) > 0 && flush_slot0.is_none() {
                         ls.can_cache = false;
@@ -1549,8 +1605,16 @@ impl super::Server {
                     active[i0].can_cache = false;
                 }
             }
-            agg_tokens += emitted_total;
-            agg_secs += t_step.elapsed().as_secs_f64();
+            let step_secs = t_step.elapsed().as_secs_f64().max(1e-4);
+            if emitted_total > 0 {
+                let agg_inst = emitted_total as f64 / step_secs;
+                agg_ema = if agg_ema == 0.0 { agg_inst } else { agg_ema * 0.8 + agg_inst * 0.2 };
+                for (i, n_em) in emitted_vec {
+                    let ls = &mut active[i];
+                    let inst = n_em as f64 / step_secs;
+                    ls.tok_s_ema = if ls.tok_s_ema == 0.0 { inst } else { ls.tok_s_ema * 0.8 + inst * 0.2 };
+                }
+            }
 
             // Sort `done` descending by index before `active.remove(i)`.
             done.sort_by(|a, b| b.0.cmp(&a.0));
@@ -1564,8 +1628,7 @@ impl super::Server {
             }
 
             if last_snap.elapsed() >= Duration::from_millis(250) || active.is_empty() {
-                let agg_tok_s = if agg_secs > 0.0 { agg_tokens as f64 / agg_secs } else { 0.0 };
-                push_snap(door.slots(), &*self.m, &active, agg_tok_s);
+                push_snap(door.slots(), &*self.m, &active, agg_ema);
                 last_snap = Instant::now();
             }
         }
@@ -1761,6 +1824,7 @@ mod tests {
                 prefilled: true,
                 arrived_at: Instant::now(),
                 started_tg: None,
+                tok_s_ema: 0.0,
                 can_cache: false,
             };
             write_sse_event(&mut ls, "test", 0, &super::super::conversation::Event::Content("hi".into())).unwrap();

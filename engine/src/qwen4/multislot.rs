@@ -89,6 +89,10 @@ pub(super) struct MsLayer {
     pub(super) rest: Vec<(Job, bool)>,             // TG: (job, slot_y_dispatch)
     pub(super) pp_mixer: Vec<(Job, MsDispatch)>,   // PP
     pub(super) pp_rest: Vec<(Job, MsDispatch)>,    // PP
+    /// Single-slot parallel PP replacements (`conv_long`, `conv_ring`, `delta_chunk_prep`, `walk`, `norm`)
+    /// replacing sequential `ms_conv` / `ms_delta` when `k_slots == 1 && count >= 128`.
+    pub(super) pp_fast_conv: Option<[Job; 2]>,
+    pub(super) pp_fast_delta: Option<[Job; 3]>,
 }
 
 pub(super) struct MultiSlot {
@@ -399,6 +403,27 @@ pub(super) fn build(
         "attention",
         (k::attend_group_ms(spec.attend_group_src.clone()), vec![("HEADS", f(spec.heads)), ("KV", f(spec.kv)), ("BUDGET", f(spec.blocks))]),
     );
+    let pp_fast_kernels = (spec.dk == 128
+        && spec.row % 4 == 0
+        && spec.values * k::delta_chunk_room(spec.dk) <= (2 * spec.keys + spec.values) * spec.dk)
+        .then(|| {
+            let conv_c = vec![("CHANNELS", f(spec.channels)), ("ROW", f(spec.row)), ("COPIES", 1.0)];
+            let dc = vec![
+                ("KEYS", f(spec.keys)),
+                ("VALUES", f(spec.values)),
+                ("EPS", spec.eps),
+                ("SCALE", (1.0 / (spec.dk as f64).sqrt()) as f32 as f64),
+                ("ROW", f(spec.row)),
+                ("COPIES", 1.0),
+                ("SLOT_OF", 1.0),
+            ];
+            let cl = make("convolution", (k::conv_long_pp_ms(), conv_c.clone()));
+            let cr = make("convolution", (k::conv_ring_pp_ms(), conv_c));
+            let dp = make("delta rule", (k::delta_chunk_prep(), dc.clone()));
+            let dw = make("delta rule", (k::delta_chunk_walk_pp_ms(), dc.clone()));
+            let dn = make("delta rule", (k::delta_chunk_norm(), dc));
+            (cl, cr, dp, dw, dn)
+        });
     let argmax_groups = spec.vocab.div_ceil(k::ARGMAX_TILE) as u32;
     let ms_argmax_s1 = make("argmax", (k::argmax_s1_ms(), vec![("VOCAB", f(spec.vocab)), ("GROUPS", f(argmax_groups as usize))]));
     let ms_argmax_s2 = make("argmax", (k::argmax_s2_ms(), vec![("GROUPS", f(argmax_groups as usize))]));
@@ -494,6 +519,8 @@ pub(super) fn build(
         let mut attn_raw: Option<Buffer> = None;
         let mut lin_dn: Option<Buffer> = None;
         let mut lin_def_dn = false;
+        let mut pp_fast_conv: Option<[Job; 2]> = None;
+        let mut pp_fast_delta: Option<[Job; 3]> = None;
         for j in &lj.rest {
             if j.kernel == spec.conv {
                 let b = bound.get(&j.bind).expect("conv bound");
@@ -505,6 +532,14 @@ pub(super) fn build(
                 let cj = mk_job(ms_conv, &bufs, [spec.channels.div_ceil(64) as u32, 1, 1], Per::Y);
                 rest.push((cj.clone(), true));
                 pp_rest.push((cj, MsDispatch::Slot));
+                if let Some((cl, cr, _, _, _)) = pp_fast_kernels {
+                    let cl_bufs = [&b[0], &b[1], &b[2], &conv_states[li], &b[4], &spans_buf];
+                    let cr_bufs = [&b[0], &b[1], &conv_states[li], &spans_buf];
+                    pp_fast_conv = Some([
+                        mk_job(cl, &cl_bufs, [spec.channels.div_ceil(64) as u32, 1, 1], Per::Y),
+                        mk_job(cr, &cr_bufs, [spec.channels.div_ceil(64) as u32, 1, 1], Per::None),
+                    ]);
+                }
                 if let Some((_, _, d_conv, _)) = def_kernels {
                     let cs = floats(def_slots * k::MAX_SNAP * 3 * spec.channels);
                     let d_bufs = [&b[1], &b[2], &cs, &b[4], &spans_buf];
@@ -524,6 +559,16 @@ pub(super) fn build(
                 let dj = mk_job(ms_delta, &bufs, [spec.values as u32, 1, 1], Per::Y);
                 rest.push((dj.clone(), true));
                 pp_rest.push((dj, MsDispatch::Slot));
+                if let Some((_, _, dp, dw, dnorm)) = pp_fast_kernels {
+                    let dp_bufs = [&b[0], &b[1], &b[2], &b[3], &b[4]];
+                    let dw_bufs = [&b[0], &b[1], &b[2], &dn_states[li], &b[7], &spans_buf];
+                    let dn_bufs = [&b[2], &b[5], &b[7]];
+                    pp_fast_delta = Some([
+                        mk_job(dp, &dp_bufs, [spec.values as u32, 1, 1], Per::Y),
+                        mk_job(dw, &dw_bufs, [(spec.values * spec.dk / k::DELTA_BLOCK) as u32, 1, 1], Per::None),
+                        mk_job(dnorm, &dn_bufs, [spec.values as u32, 1, 1], Per::Y),
+                    ]);
+                }
                 if let Some((_, _, _, d_delta)) = def_kernels {
                     if !lin_def_dn {
                         let kb = floats(def_slots * k::MAX_D * kvab_stride);
@@ -623,9 +668,9 @@ pub(super) fn build(
                 }
             }
         }
-        ms_layers.push(MsLayer { mixer, rest, pp_mixer, pp_rest });
+        ms_layers.push(MsLayer { mixer, rest, pp_mixer, pp_rest, pp_fast_conv, pp_fast_delta });
         if def_kernels.is_some() {
-            def_layers.push(MsLayer { mixer: d_mixer, rest: d_rest, pp_mixer: vec![], pp_rest: vec![] });
+            def_layers.push(MsLayer { mixer: d_mixer, rest: d_rest, pp_mixer: vec![], pp_rest: vec![], pp_fast_conv: None, pp_fast_delta: None });
         }
     }
 
@@ -1315,7 +1360,17 @@ impl Qwen4 {
         }
 
         let mut part = super::batch::Part::for_multislot(count, used, embeddings, ngram);
+        let pp_chunked = k_slots == 1
+            && count >= 128
+            && std::env::var_os("KEYHOLE_MS_PP_CHUNKED").is_none_or(|v| v != "0");
+        let pp_fast = std::env::var_os("KEYHOLE_MS_PP_FAST").is_none_or(|v| v != "0");
+        let pp_prof = std::env::var_os("KEYHOLE_MS_PP_PROF").is_some_and(|v| v == "1");
+        let saved_fast = self.fast;
+        if pp_fast {
+            self.fast = self.reads_fast(count);
+        }
         let by = self.chosen_by(count);
+        let mut p_t = [0.0f64; 4]; // [gpu_submit, picks, experts, settle]
         // Optional staging ring + balanced per-layer quota Q_l (KEYHOLE_PP_STAGE=1) for SSD-bound
         // multi-agent prefill: keeps the top-Q_l tail-window experts of each layer resident in RAM
         // while cold experts stream through a small ephemeral ring.
@@ -1365,7 +1420,51 @@ impl Qwen4 {
                     let ml = &ms.layers[l];
                     let mut pass = enc.begin_compute_pass(&Default::default());
                     dispatch_pp(&mut pass, &self.pipes, &ml.pp_mixer);
-                    dispatch_pp(&mut pass, &self.pipes, &ml.pp_rest);
+                    if pp_chunked && ml.pp_fast_conv.is_some() && ml.pp_fast_delta.is_some() {
+                        let [cl, cr] = ml.pp_fast_conv.as_ref().unwrap();
+                        let [dp, dw, dnorm] = ml.pp_fast_delta.as_ref().unwrap();
+                        let mut slot_stage = 0usize;
+                        for (j, mode) in &ml.pp_rest {
+                            if *mode == MsDispatch::Slot {
+                                slot_stage += 1;
+                                if slot_stage == 1 {
+                                    // Replace `ms_conv` with parallel `conv_long` + `conv_ring`.
+                                    pass.set_pipeline(&self.pipes[cl.kernel]);
+                                    pass.set_bind_group(0, &cl.bind, &[]);
+                                    pass.dispatch_workgroups(cl.grid[0], count.div_ceil(4) as u32, 1);
+                                    pass.set_pipeline(&self.pipes[cr.kernel]);
+                                    pass.set_bind_group(0, &cr.bind, &[]);
+                                    pass.dispatch_workgroups(cr.grid[0], 1, 1);
+                                } else if slot_stage == 2 {
+                                    // Replace sequential `ms_delta` with chunked parallel `prep` + `walk` + `norm`.
+                                    pass.set_pipeline(&self.pipes[dp.kernel]);
+                                    pass.set_bind_group(0, &dp.bind, &[]);
+                                    pass.dispatch_workgroups(dp.grid[0], count.div_ceil(k::DELTA_CHUNK) as u32, 1);
+                                    pass.set_pipeline(&self.pipes[dw.kernel]);
+                                    pass.set_bind_group(0, &dw.bind, &[]);
+                                    pass.dispatch_workgroups(dw.grid[0], 1, 1);
+                                    pass.set_pipeline(&self.pipes[dnorm.kernel]);
+                                    pass.set_bind_group(0, &dnorm.bind, &[]);
+                                    pass.dispatch_workgroups(dnorm.grid[0], count as u32, 1);
+                                }
+                                continue;
+                            }
+                            let n = match mode {
+                                MsDispatch::Batch => by,
+                                MsDispatch::Token => count,
+                                MsDispatch::Slot => k_slots,
+                            };
+                            let (kernel, bind, [x, y, z]) = chosen(j, n);
+                            if x == 0 || y == 0 || z == 0 {
+                                continue;
+                            }
+                            pass.set_pipeline(&self.pipes[kernel]);
+                            pass.set_bind_group(0, bind, &[]);
+                            pass.dispatch_workgroups(x, y, z);
+                        }
+                    } else {
+                        dispatch_pp(&mut pass, &self.pipes, &ml.pp_rest);
+                    }
                 }
                 enc.copy_buffer_to_buffer(&self.picked, 0, &self.rows.picked_staging, 0, (count * 3 * used * 4) as u64);
                 match self.long_x.as_ref().filter(|_| count >= self.long) {
@@ -1375,9 +1474,11 @@ impl Qwen4 {
                     }
                     None => enc.copy_buffer_to_buffer(&self.hm, 0, &self.rows.x_staging, 0, (count * d * 4) as u64),
                 }
+                let t_p0 = Instant::now();
                 self.gpu.submit([enc.finish()]);
-
+                let t_p1 = Instant::now();
                 let (ahead, uses) = self.layer_picks(&mut part, l)?;
+                let t_p2 = Instant::now();
                 if staging {
                     let mut scores = vec![0.0f32; self.experts];
                     for &(off, len) in &agent_spans {
@@ -1399,11 +1500,30 @@ impl Qwen4 {
                     self.store.pp_stage_layer(l, &keep_ids);
                 }
                 let settling = self.layer_experts(&mut part, l, ahead, &uses, super::batch::Settle::Alone, None)?;
+                let t_p3 = Instant::now();
                 self.layer_settle(&mut part, settling)?;
+                let t_p4 = Instant::now();
+                if pp_prof {
+                    p_t[0] += (t_p1 - t_p0).as_secs_f64();
+                    p_t[1] += (t_p2 - t_p1).as_secs_f64();
+                    p_t[2] += (t_p3 - t_p2).as_secs_f64();
+                    p_t[3] += (t_p4 - t_p3).as_secs_f64();
+                }
             }
             self.gpu.wait();
             Ok(())
         })();
+        self.fast = saved_fast;
+        if pp_prof {
+            eprintln!(
+                "  ms_pp_prof ({k_slots} slot(s), {count} tok, fast={}): submit {:.1} ms, picks {:.1} ms, experts {:.1} ms, settle {:.1} ms",
+                pp_fast && self.reads_fast(count),
+                p_t[0] * 1e3,
+                p_t[1] * 1e3,
+                p_t[2] * 1e3,
+                p_t[3] * 1e3,
+            );
+        }
         if staging {
             self.store.pp_stage_close();
         }

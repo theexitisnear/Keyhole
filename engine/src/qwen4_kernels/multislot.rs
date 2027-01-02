@@ -672,3 +672,45 @@ fn main(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index
 }
 "#.to_string()
 }
+
+/// Multi-slot single-slot fast PP `conv_long`: exact `delta::conv_long()` reading `state[spans[0].slot_id]`.
+/// Bindings: `[pp, p, weight, state, u, spans]`. Dispatch: `(CHANNELS / 64, count / 4 rounded up, 1)`.
+pub fn conv_long_pp_ms() -> String {
+    let base = conv_long();
+    let s = swap(
+        &base,
+        "@group(0) @binding(4) var<storage, read_write> u: array<f32>;       // [position][CHANNELS]\n",
+        "@group(0) @binding(4) var<storage, read_write> u: array<f32>;       // [position][CHANNELS]\n@group(0) @binding(5) var<uniform> spans: array<SlotSpan, 16>;\n",
+    );
+    let s = swap(&s, "ring_from(0u)", "spans[0].slot_id");
+    [MS_SPAN, &s].concat()
+}
+
+/// Multi-slot single-slot fast PP `conv_ring`: exact `delta::conv_ring()` writing `state[spans[0].slot_id]`.
+/// Bindings: `[pp, p, state, spans]`. Dispatch: `(CHANNELS / 64, 1, 1)`.
+pub fn conv_ring_pp_ms() -> String {
+    let base = conv_ring();
+    let s = swap(
+        &base,
+        "@group(0) @binding(2) var<storage, read_write> state: array<f32>;   // [copy][3][CHANNELS]: P_{p-3}, P_{p-2}, P_{p-1}\n",
+        "@group(0) @binding(2) var<storage, read_write> state: array<f32>;   // [copy][3][CHANNELS]: P_{p-3}, P_{p-2}, P_{p-1}\n@group(0) @binding(3) var<uniform> spans: array<SlotSpan, 16>;\n",
+    );
+    let s = swap(&s, "ring_from(0u)", "spans[0].slot_id");
+    let s = swap(&s, "ring_to(t)", "spans[0].slot_id");
+    [MS_SPAN, &s].concat()
+}
+
+/// Multi-slot single-slot fast PP `delta_chunk_walk`: exact `delta_chunk::delta_chunk_walk()`
+/// reading/writing `state[spans[0].slot_id]` with `COPIES = 1, SLOT_OF = 1`.
+/// Bindings: `[pp, u, p, state, out, spans]`. Dispatch: `(VALUES * 128 / DELTA_BLOCK, 1, 1)`.
+pub fn delta_chunk_walk_pp_ms() -> String {
+    let base = delta_chunk_walk();
+    let s = swap(
+        &base,
+        "@group(0) @binding(4) var<storage, read_write> out: array<vec4<f32>>;    // [position][VALUES][Q4]: o, before its norm\n",
+        "@group(0) @binding(4) var<storage, read_write> out: array<vec4<f32>>;    // [position][VALUES][Q4]: o, before its norm\n@group(0) @binding(5) var<uniform> spans: array<SlotSpan, 16>;\n",
+    );
+    let s = swap(&s, "ring_from(0u)", "spans[0].slot_id");
+    let s = swap(&s, "ring_to(at)", "spans[0].slot_id");
+    [MS_SPAN, &s].concat()
+}

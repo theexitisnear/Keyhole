@@ -806,7 +806,7 @@ impl Qwen4 {
     }
 
     /// Whether the next piece, or pair, whose shorter piece has `least` positions is read in 16 bits (KEYHOLE_READ16): each that the units' kernels take.
-    fn reads_fast(&self, least: usize) -> bool {
+    pub(super) fn reads_fast(&self, least: usize) -> bool {
         self.read16 && least >= crate::mma::from()
     }
 
