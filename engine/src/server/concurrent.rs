@@ -755,7 +755,12 @@ impl super::Server {
                             }
                             Err(None) => continue,
                         };
-                        let r = match super::request::judged(api, self.read(&b, super::request::prompt), &b, &self.tok, slot_cap) {
+                        let render = if api == super::Api::Chat {
+                            super::request::prompt
+                        } else {
+                            super::messages::prompt
+                        };
+                        let r = match super::request::judged(api, self.read(&b, render), &b, &self.tok, slot_cap) {
                             Ok(v) => v,
                             Err((_, why)) => {
                                 let _ = client.refuse(&why);
