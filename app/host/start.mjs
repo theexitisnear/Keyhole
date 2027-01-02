@@ -35,6 +35,7 @@ import { reader } from "./status.mjs";
 import { tell as pageEvents } from "./tell.mjs";
 import { turns as turnsOf } from "./turn.mjs";
 import { jobs } from "./jobs.mjs";
+import { subagents } from "./subagents.mjs";
 import { left } from "./left.mjs";
 import { installer, releaseHome } from "./update-install.mjs";
 import { updateChecker } from "./updates.mjs";
@@ -63,6 +64,7 @@ export async function start(opts) {
             listening: opts.listening === undefined ? listening(allowed.ports) : opts.listening },
         notes: [], // what the model is told with the person's next message, each { text, call }: a change of its own that was undone (`call`: the call that made it)
         chat: fresh(root), chats: kept(opts.chats), busy: false, abort: null, ready: false, used: 0, shown: "", settle: null, tally: null, flying: null, toldTurn: "",
+        queue: new Map(), slotsMeta: { ctx: 0, main_max_ctx: 0, sub_max_ctx: 0 },
         leaving: null, mcp: null, app: null, next: null, // next: the new version's Keyhole.exe, started as this app quits (an update's restart)
         unclaimed: !!opts.window, // without a window the token goes to whoever started the host, on its standard output
         log: line => opts.quiet || console.error(line),
@@ -100,11 +102,20 @@ export async function start(opts) {
     // True once the engine answers 200 on GET /v1/slots (KEYHOLE_AGENTS >= 2); unlocks the Agent tool.
     h.multislotOn = false;
     h.multislot = () => h.multislotOn === true;
+    h.subagentMaxCtx = () => {
+        const engineCap = Number(h.slotsMeta?.sub_max_ctx) || Math.floor(h.ctx / 2);
+        const userCap = Number(opts.app?.settings?.get().subagentCtx) || 0;
+        return Math.max(1024, (userCap > 0 ? Math.min(userCap, engineCap) : engineCap) & ~3);
+    };
     const probeSlots = async () => {
         if (!h.engine?.origin) return;
         try {
             const r = await fetch(`${h.engine.origin}/v1/slots`);
             h.multislotOn = r.ok;
+            if (r.ok) {
+                const snap = await r.json().catch(() => null);
+                if (snap) h.slotsMeta = { ctx: snap.ctx || 0, main_max_ctx: snap.main_max_ctx || 0, sub_max_ctx: snap.sub_max_ctx || 0 };
+            }
         } catch { h.multislotOn = false; }
     };
     probeSlots();
@@ -143,6 +154,15 @@ export async function start(opts) {
         else if (view.state !== "running") chats.change(job.chat, items => { const item = items.find(i => i.id === job.call); if (item) item.job = view; });
     } });
     h.env.jobs = h.jobs;
+    // Background sub-agents (subagents.mjs): update the spawning Agent card in place, even after its turn ended.
+    h.subagents = subagents({ update(job, card, note) {
+        const n = job.chat === h.chat.id ? h.chat.items.findIndex(item => item.id === job.call) : -1;
+        if (n >= 0) { tell.patch(n, { sub: card, result: note }); if (job.state !== "running") chats.save(); }
+        else if (job.state !== "running") chats.change(job.chat, items => { const item = items.find(i => i.id === job.call); if (item) Object.assign(item, { sub: card, result: note }); });
+    } });
+    h.env.subagents = h.subagents;
+    h.env.subagentMaxCtx = h.subagentMaxCtx;
+    h.link = link;
     h.left = left(h, tell); // what the commands of other conversations left running
     const files = changes(h, { tell, chats });
     h.env.stale = files.stale; // a file that is not as the model last saw it, which a Write does not write over unseen (tools/files.mjs)
@@ -253,6 +273,7 @@ export async function start(opts) {
             h.next = null;
         }
         h.abort?.abort();
+        h.subagents?.stopAll(h.engine?.origin);
         for (const res of h.pages) res.end();
         h.pages.clear(); // a turn that is still ending has no page left to tell
         server.close();

@@ -51,7 +51,7 @@ function steer(e) {
     e.preventDefault();
     return true;
 }
-const waiting = el("div", { class: "pending" }), action = el("span", { class: "action" });
+const waiting = el("div", { class: "pending" }), queuedBar = el("div", { class: "queued-list", hidden: true }), action = el("span", { class: "action" });
 const picker = el("input", { type: "file", accept: "image/*", multiple: true, hidden: true, onchange: e => { attach(e.target.files); e.target.value = ""; } });
 const more = el("button", { type: "button", class: "icon-btn", "aria-label": "Add a picture",
     onclick: () => (page.state.status.sees ? picker.click() : ((page.hint = "This model does not see pictures."), drawComposer())) }, sign("attach"));
@@ -68,15 +68,25 @@ async function think(word) {
 }
 const under = el("p", { class: "under" });
 const asideBtn = el("button", { type: "button", class: "icon-btn aside-btn", title: "Question annexe sans interrompre (Ctrl+K)", "aria-label": "Question annexe", hidden: true, onclick: () => redraw.aside?.() }, "↳ Annexe");
+const queueBtn = el("button", { type: "button", class: "btn small queue-btn", title: "Envoyer automatiquement à la fin du tour", hidden: true, onclick: () => send() }, "File");
 const claudeBar = el("p", { class: "claude-bar", role: "status", hidden: true });
-export const composer = el("footer", { class: "composer" }, jump, el("div", { class: "column" }, claudeBar, statusLine, waiting,
-    el("div", { class: "entry" }, menu, box, el("div", { class: "controls" }, more, picker, asksSwitch, effort, asideBtn, action)), under));
+export const composer = el("footer", { class: "composer" }, jump, el("div", { class: "column" }, claudeBar, statusLine, queuedBar, waiting,
+    el("div", { class: "entry" }, menu, box, el("div", { class: "controls" }, more, picker, asksSwitch, effort, asideBtn, queueBtn, action)), under));
 export const focusBox = () => box.focus();
 
 function tall() { box.style.height = "auto"; box.style.height = Math.min(box.scrollHeight, 260) + "px"; }
 
 export function drawComposer() {
-    const state = page.state, s = state.status, can = s.ready && !state.busy && (box.value.trim() || pending.length);
+    const state = page.state, s = state.status, hasContent = !!(box.value.trim() || pending.length), can = s.ready && !state.busy && hasContent;
+    const q = state.queue ?? [], qKey = JSON.stringify(q.map(x => [x.id, x.text, x.images]));
+    if (queuedBar.dataset.key !== qKey) {
+        queuedBar.dataset.key = qKey;
+        queuedBar.hidden = !q.length;
+        fill(queuedBar, q.map((item, i) => el("div", { class: "queued-item" },
+            el("span", { class: "queued-tag" }, i === 0 ? "Next turn" : `#${i + 1}`),
+            el("span", { class: "queued-text", title: item.text }, (item.text || "").replace(/\s+/g, " ").trim() || `${item.images} image(s)`),
+            el("button", { type: "button", class: "queued-rm", "aria-label": "Retirer de la file", onclick: () => post("/api/queue", { action: "remove", id: item.id }) }, "×"))));
+    }
     // The thumbnails are built again only when the pictures have changed, not at each of the engine's figures: a remove
     // button keeps its focus, and the pictures are not decoded again many times a second.
     if (drawnAdded !== added) {
@@ -92,6 +102,7 @@ export function drawComposer() {
             : el("button", { type: "button", class: "btn primary send", "aria-label": "Send", onclick: send }, sign("send", 15)));
     }
     if (!state.busy) action.firstChild.disabled = !can;
+    queueBtn.hidden = !(state.busy && s.ready && hasContent);
     asideBtn.hidden = !state.busy;
     more.classList.toggle("off", !s.sees);
     more.title = s.sees ? "Add a picture (or paste one, or drop it on the window)" : "This model does not see pictures";
@@ -110,7 +121,7 @@ export function drawComposer() {
     const claude = state.app?.claude?.open;
     claudeBar.hidden = !claude;
     claudeBar.textContent = claude ? "Claude Code is using the engine in its terminal. The chat waits until that terminal is closed." : "";
-    under.textContent = page.hint || (!s.ready ? "Send waits for the model." : state.busy ? "" : "Enter sends, Shift+Enter starts a new line."); // while a turn runs, the status line says that Esc stops it
+    under.textContent = page.hint || (!s.ready ? "Send waits for the model." : state.busy ? "Enter queues for the next turn, Shift+Enter starts a new line." : "Enter sends, Shift+Enter starts a new line."); // while a turn runs, the status line says that Esc stops it
 }
 redraw.composer = drawComposer;
 /** A starter's words put in the box, ready to send. */
@@ -119,12 +130,14 @@ redraw.write = words => { box.value = words; tall(); drawComposer(); box.focus()
 let sending = false; // a message on its way: a second Enter or click before the host has answered sends nothing more
 async function send() {
     const state = page.state;
-    if (sending || !state.status.ready || state.busy || (!box.value.trim() && !pending.length)) return;
+    if (sending || !state.status.ready || (!box.value.trim() && !pending.length)) return;
     sending = true;
-    const answer = await post("/api/send", { text: box.value, images: pending });
+    const route = state.busy ? "/api/queue" : "/api/send";
+    const payload = state.busy ? { action: "add", text: box.value, images: pending } : { text: box.value, images: pending };
+    const answer = await post(route, payload);
     sending = false;
-    page.hint = answer.status === 200 ? "" : `Not sent: ${answer.error}.`;
-    if (answer.status === 200) { box.value = ""; pending.length = 0; added++; tall(); follow(); }
+    page.hint = answer.status === 200 ? (state.busy && answer.queued ? "Queued for the next turn." : "") : `Not sent: ${answer.error}.`;
+    if (answer.status === 200) { box.value = ""; pending.length = 0; added++; tall(); if (!state.busy) follow(); }
     drawComposer();
 }
 

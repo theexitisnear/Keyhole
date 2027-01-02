@@ -72,6 +72,7 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
     // conversation that goes on after the engine was started again, or that is opened again in a later session, would
     // otherwise hold two calls of one id, and an undo or an answer would find the other one. A repeat gets a suffix, also one
     // of a call that was dropped with its reply (message.mjs): its changes to files are still listed under its id.
+    let subAskSeq = 0;
     const unused = id => { let name = String(id || "toolu"); for (let k = 2; h.chat.items.some(item => item.id === name) || h.chat.dropped?.includes(name); k++) name = `${id}_${k}`; return name; };
 
     /** One reply, streamed. Its blocks go into `content` as they come, so that a reply stopped half-way keeps what
@@ -311,16 +312,46 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
             else {
                 if (call.name === "Bash") h.left.runs(h.chat.id);
                 const subEnv = call.name === "Agent" ? {
-                    onProgress: (text, sub) => tell.patch(n, sub ? { result: text, sub } : { result: text }),
-                    runSubTool: async (name, input) => {
+                    onProgress: (text, sub) => {
+                        const idx = h.chat.items.findIndex(item => item.id === call.id);
+                        if (idx >= 0) tell.patch(idx, sub ? { result: text, sub } : { result: text });
+                    },
+                    runSubTool: async (name, input, subSignal) => {
                         if (!["Read", "Write", "Edit", "Glob", "Grep"].includes(name)) throw new Error(`tool ${name} not available in sub-agent`);
                         const need = decide(name, input, { ...h.allowed, output: h.jobs?.place(h.chat.id) });
-                        if (need) throw new Error(`permission required for ${name} (disable Ask first or let the main agent run it)`);
-                        const subCall = { id: `${call.id}-${Date.now()}`, name, input };
+                        const subCall = { id: `${call.id}-sub-${++subAskSeq}`, name, input };
+                        let askN = -1;
+                        if (need) {
+                            tally.asked++;
+                            askN = tell.add({ t: "tool", id: subCall.id, name, input, state: "asking", ask: { ...need, from: "sub-agent" } });
+                            const answer = await new Promise(resolve => {
+                                h.asks.set(subCall.id, resolve);
+                                subSignal?.addEventListener("abort", () => resolve("deny"), { once: true });
+                            });
+                            h.asks.delete(subCall.id);
+                            if (answer === "deny") {
+                                tally.denied++;
+                                tell.patch(askN, { state: "denied", ask: null, result: "The user did not allow this sub-agent call." });
+                                throw new Error("The user did not allow this. Do not try another way.");
+                            }
+                            if (answer === "all") allow(true);
+                            const a = h.allowed;
+                            if (answer === "session" && need.session) need.kind === "command" ? a.commands.add(need.key) : need.kind === "tool" ? a.calls.add(need.key)
+                                : need.kind === "site" ? a.sites.add(need.key) : need.kind === "read" ? a.folders.push(need.key) : (a.write = true);
+                        }
                         const keptSub = changes.before(subCall);
-                        const r = await TOOLS[name].run(input, { ...h.env, signal, chat: h.chat.id, call: subCall.id });
-                        if (keptSub) changes.after(subCall, keptSub);
-                        return typeof r === "string" ? r : r.text;
+                        if (askN >= 0) tell.patch(askN, { state: "running", ask: null, ...(keptSub?.file && { file: keptSub.file }) });
+                        try {
+                            const r = await TOOLS[name].run(input, { ...h.env, signal: subSignal ?? signal, chat: h.chat.id, call: subCall.id });
+                            const text = typeof r === "string" ? r : r.text;
+                            const diff = typeof r === "string" ? undefined : r.diff;
+                            const undo = !!keptSub && changes.after(subCall, keptSub);
+                            if (askN >= 0) tell.patch(askN, { state: "done", result: text, ...(diff && { diff }), ...(undo && { undo: true }) });
+                            return text;
+                        } catch (err) {
+                            if (askN >= 0) tell.patch(askN, { state: "error", result: String(err?.message ?? err) });
+                            throw err;
+                        }
                     },
                 } : {};
                 out = await TOOLS[call.name].run(call.input, { ...h.env, ...subEnv, signal, chat: h.chat.id, call: call.id });
@@ -385,8 +416,8 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
                     for (j = i + 1; free(calls[i]) && j < calls.length && free(calls[j]);) j++;
                     results.push(...await Promise.all(calls.slice(i, j).map(call => act(call, signal, stop === "max_tokens" && call === calls.at(-1), reply))));
                 }
-                // A background job that has ended since the model was last told: a line with this step's last result.
-                const ended = h.jobs?.told(h.chat.id);
+                // Background jobs & sub-agents that ended since the model was last told: append to this step's last result.
+                const ended = [h.jobs?.told(h.chat.id), h.subagents?.told(h.chat.id)].filter(Boolean).join("\n\n");
                 if (ended) { const r = results.at(-1); r.content = typeof r.content === "string" ? `${r.content}${r.content.endsWith("\n") ? "\n" : "\n\n"}${ended}` : [...r.content, { type: "text", text: ended }]; }
                 push("user", results);
                 chats.save();
@@ -424,6 +455,7 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
                 h.abort = h.effort = null;
                 try { tell.told(); } catch {} // before the end of `busy`, so that the page's line goes from the turn's story straight to its last words
                 tell.working(false);
+                if (!signal.aborted) setImmediate(() => h.drainQueue?.());
             }
         }
     }

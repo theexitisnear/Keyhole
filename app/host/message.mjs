@@ -53,7 +53,7 @@ export function messages(h, { tell, chats, turns, changes }) {
         const taken = wanted(words, skills(h.root)).filter(w => w.how === "slash" || !chat.before.skills.includes(w.skill.name)).flatMap(w => {
             try { return [{ name: w.skill.name, text: sent(w.skill) }]; } catch { return []; }
         });
-        const ended = h.jobs?.told(chat.id, true); // background jobs that ended since the model was last told (jobs.mjs)
+        const ended = [h.jobs?.told(chat.id, true), h.subagents?.told(chat.id)].filter(Boolean).join("\n\n"); // background jobs & sub-agents that ended since last told
         turns.push("user", [...[...h.notes.map(note => note.text), ...(ended ? [ended] : [])].map(text => ({ type: "text", text })), ...pictures.map(source => ({ type: "image", source: { type: "base64", ...source } })),
             ...taken.map(s => ({ type: "text", text: s.text })), ...(words.trim() ? [{ type: "text", text: words }] : [])]);
         h.notes = [];
@@ -63,6 +63,20 @@ export function messages(h, { tell, chats, turns, changes }) {
         for (const s of taken) tell.add({ t: "note", kind: "skill", text: `The skill ${s.name} goes to the model with this message.` });
     }
     const go = dropped => { turns.turn(dropped).catch(() => h.log("a turn ended with a failure of the host's own")); };
+    const queueList = chatId => (h.queue?.get(chatId) ?? []).map(({ id, text, at, pictures }) => ({ id, text, at, images: pictures?.length ?? 0 }));
+    const emitQueue = chatId => { if (chatId === h.chat.id) tell.emit({ type: "queue", queue: queueList(chatId) }); };
+    let qSeq = 1;
+    h.drainQueue = () => {
+        if (h.busy) return;
+        const list = h.queue?.get(h.chat.id);
+        if (!list?.length || !tell.view().ready) return;
+        const next = list.shift();
+        if (!list.length) h.queue.delete(h.chat.id);
+        emitQueue(h.chat.id);
+        put(next.text, next.pictures);
+        chats.save();
+        go();
+    };
 
     /** Takes the last message (`last`, where `lastSent` found it) and all that came after it out of the conversation, with
      *  what the model learnt there. The note of a summary made since stays, before the message: the summary does too. */
@@ -92,6 +106,36 @@ export function messages(h, { tell, chats, turns, changes }) {
             chats.save();
             go();
             return {};
+        },
+        "POST /api/queue": b => {
+            const action = String(b.action ?? "add");
+            const chatId = h.chat.id;
+            if (action === "clear") {
+                h.queue.delete(chatId);
+                emitQueue(chatId);
+                return { queue: [] };
+            }
+            if (action === "remove") {
+                const list = (h.queue.get(chatId) ?? []).filter(x => x.id !== String(b.id));
+                if (list.length) h.queue.set(chatId, list); else h.queue.delete(chatId);
+                emitQueue(chatId);
+                return { queue: queueList(chatId) };
+            }
+            const words = String(b.text ?? "").slice(0, 1e6), images = Array.isArray(b.images) ? b.images.slice(0, 8) : [];
+            if (images.some(i => !Object.values(PICTURES).includes(i?.media_type) || typeof i.data !== "string" || !/^[A-Za-z0-9+/]*=*$/.test(i.data))) throw fail(400, "a picture is png, jpeg, gif or bmp, in base64");
+            const pictures = images.map(i => ({ media_type: i.media_type, data: i.data }));
+            sendable(words, pictures);
+            if (!h.busy) {
+                put(words, pictures);
+                chats.save();
+                go();
+                return { queued: false, queue: queueList(chatId) };
+            }
+            const list = h.queue.get(chatId) ?? [];
+            list.push({ id: `q_${qSeq++}`, text: words, pictures, at: Date.now() });
+            h.queue.set(chatId, list);
+            emitQueue(chatId);
+            return { queued: true, queue: queueList(chatId) };
         },
         // The last message again: `id` and `n`, its conversation and its item as the page has them; `text` and `pictures` (which of its pictures stay, by
         // their places), where it was edited. Where the reply to it changed files and `changes` does not say whether to

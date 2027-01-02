@@ -103,16 +103,26 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
                 idle();
                 Object.assign(h, { chat: fresh(h.root), used: 0, notes: [], tally: null }); // an undo's note was about the conversation that is gone
             }
+            h.subagents?.stopChat(b.id, h.engine?.origin);
+            h.queue?.delete(b.id);
             chats.remove(b.id);
             tell.emit(tell.snapshot());
             return {};
         },
-        // Optional multi-agent observability & ephemeral "Question annexe" proxies (quietly return empty when offline).
+        "POST /api/subagents/stop": async b => {
+            try { return { ok: true, ...(await h.subagents.stop(String(b.id ?? ""), { chat: h.chat.id, engineOrigin: h.engine?.origin })) }; }
+            catch (e) { throw fail(400, e.message); }
+        },
+        // Optional multi-agent observability & ephemeral "Question annexe" / "Scindé" proxies (quietly return empty when offline).
         "POST /api/slots": async () => {
             if (!h.ready || !h.engine?.origin) return { slots: [] };
             try {
                 const r = await fetch(`${h.engine.origin}/v1/slots`);
-                return r.ok ? await r.json() : { slots: [] };
+                if (!r.ok) return { slots: [] };
+                const snap = await r.json();
+                h.slotsMeta = { ctx: snap.ctx || 0, main_max_ctx: snap.main_max_ctx || 0, sub_max_ctx: snap.sub_max_ctx || 0 };
+                snap.subagentCap = h.subagentMaxCtx?.() ?? 8192;
+                return snap;
             } catch { return { slots: [] }; }
         },
         "POST /api/slots/action": async b => {
@@ -131,16 +141,52 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
             for (const [k, v] of Object.entries(b.headers ?? {})) {
                 if (k.toLowerCase().startsWith("x-keyhole-")) reqHeaders[k] = String(v);
             }
+            const maxCap = h.subagentMaxCtx?.() ?? 8192;
+            const askCtx = Number(reqHeaders["X-Keyhole-Max-Ctx"]) || maxCap;
+            reqHeaders["X-Keyhole-Max-Ctx"] = String(Math.max(1024, Math.min(maxCap, askCtx) & ~3));
+            const history = Array.isArray(b.history) ? b.history.slice(-12).filter(m => (m?.role === "user" || m?.role === "assistant") && typeof m.text === "string" && m.text.trim()) : [];
+            const wantLive = String(reqHeaders["X-Keyhole-Fork"] ?? "").toLowerCase() === "live";
+            // Live fork: send through /v1/messages with the exact parent `system` + `tools` + `messages` prefix
+            // so `run_concurrent` matches `slot 0`'s KV cache bit-for-bit (instant O(1) CoW fork).
+            if (wantLive && h.link && h.chat.messages?.length) {
+                const extra = [...history.map(m => ({ role: m.role, content: [{ type: "text", text: m.text }] })), { role: "user", content: [{ type: "text", text: `[Question annexe — ne modifie pas le fil principal]\n${text}` }] }];
+                const msgs = h.chat.messages.slice();
+                for (const m of extra) {
+                    if (msgs.at(-1)?.role === m.role) {
+                        const prev = msgs.at(-1);
+                        msgs[msgs.length - 1] = { role: prev.role, content: [...prev.content, ...m.content] };
+                    } else msgs.push(m);
+                }
+                const base = h.link.base();
+                const r = await fetch(`${h.engine.origin}/v1/messages`, {
+                    method: "POST",
+                    headers: reqHeaders,
+                    body: JSON.stringify({ ...base, messages: msgs, max_tokens: 1024 }),
+                });
+                if (!r.ok) throw fail(r.status, await r.text().catch(() => "side question failed"));
+                const data = await r.json();
+                const replyText = (Array.isArray(data?.content) ? data.content : []).filter(c => c?.type === "text").map(c => c.text).join("\n").trim();
+                const thinkingText = (Array.isArray(data?.content) ? data.content : []).filter(c => c?.type === "thinking").map(c => c.thinking).join("\n").trim();
+                return {
+                    slotId: Number(r.headers.get("x-keyhole-slot-id") ?? 0) || null,
+                    reply: replyText || (thinkingText ? `(Réflexion uniquement)\n${thinkingText.slice(-1500)}` : ""),
+                    cachedTokens: Number(data?.usage?.cache_read_input_tokens ?? 0) || 0,
+                    forked: true,
+                };
+            }
+            const msgs = [...history.map(m => ({ role: m.role, content: m.text })), { role: "user", content: text }];
             const r = await fetch(`${h.engine.origin}/v1/chat/completions`, {
                 method: "POST",
                 headers: reqHeaders,
-                body: JSON.stringify({ messages: [{ role: "user", content: text }], stream: false, max_tokens: 512 }),
+                body: JSON.stringify({ messages: msgs, stream: false, max_tokens: 1024 }),
             });
             if (!r.ok) throw fail(r.status, await r.text().catch(() => "side question failed"));
             const data = await r.json();
             return {
                 slotId: Number(r.headers.get("x-keyhole-slot-id") ?? 0) || null,
                 reply: data?.choices?.[0]?.message?.content ?? "",
+                cachedTokens: Number(data?.usage?.prompt_tokens_details?.cached_tokens ?? 0) || 0,
+                forked: false,
             };
         },
     };

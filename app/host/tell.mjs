@@ -86,6 +86,7 @@ export function tell(h) {
 
     const listed = () => emit({ type: "chats", chats: h.chats });
     const snapshot = () => release() ?? ({ type: "state", chat: { id: h.chat.id, title: h.chat.title, folder: h.chat.folder, items: h.chat.items }, last: last(), busy: h.busy,
+        queue: (h.queue?.get(h.chat.id) ?? []).map(({ id, text, at, pictures }) => ({ id, text, at, images: pictures?.length ?? 0 })),
         allow: h.allowed.all, folder: h.root, wide: h.allowed.wide, effort: h.opts.effort, status: view(), turn: turnView(), chats: h.chats, files: h.files?.() ?? null, preview: h.preview?.base ?? "", network: h.previewNetwork === true, version: VERSION, ...(h.app && { app: h.app.view() }) });
 
     return { emit, nudge, soon, add, patch, more, drop, note, view, status, working, turnView, told, listed, snapshot };

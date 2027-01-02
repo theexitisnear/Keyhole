@@ -33,11 +33,12 @@ if (!page.token) {
 
 const aside = createAsideDrawer({
     getParentPos: () => page.state.status?.used ?? 0,
-    onAsk: async (text, headers) => {
+    onAsk: async (text, headers, history = []) => {
         aside.setReply("…");
-        const answer = await post("/api/aside", { text, headers }).catch(() => ({ status: 500, error: "host unreachable" }));
+        const answer = await post("/api/aside", { text, headers, history }).catch(() => ({ status: 500, error: "host unreachable" }));
         if (answer.status === 200) {
             aside.setSlotId(answer.slotId ?? null);
+            aside.setMeta(answer);
             aside.setReply(answer.reply || "(empty reply)", true);
         } else {
             aside.setReply(`Erreur : ${answer.error || answer.status}`, false);
@@ -47,23 +48,24 @@ const aside = createAsideDrawer({
         redraw.write?.(`[Note annexe]\n${reply}\n\n`);
         aside.close();
     },
-    onSummarize: async (slotId) => {
+    onSummarize: async (slotId, history = []) => {
         aside.setReply("Résumé…");
         const headers = { "X-Keyhole-Parent": slotId ? String(slotId) : "active", "X-Keyhole-Fork": "live", "X-Keyhole-Ephemeral": "1", "X-Keyhole-Priority": "low" };
-        const answer = await post("/api/aside", { text: "Résume ta réponse précédente en 3 lignes concises.", headers }).catch(() => ({ status: 500 }));
-        if (answer.status === 200) aside.setReply(answer.reply || "", true);
+        const answer = await post("/api/aside", { text: "Résume ta réponse précédente en 3 lignes concises.", headers, history }).catch(() => ({ status: 500 }));
+        if (answer.status === 200) { aside.setMeta(answer); aside.setReply(answer.reply || "", true); }
     },
     onClose: (slotId) => {
         if (slotId) post("/api/slots/action", { id: slotId, action: "cancel" }).catch(() => {});
     },
 });
 aside.bindShortcut(document);
+aside.bindSelection(log);
 redraw.aside = () => aside.open();
 
 const said = el("div", { class: "said", "aria-live": "polite" });
 // The frame: the left bar, the middle, and the right bar; with the preview pane open (pane/pane.js), the divider and the
 // pane between the middle and the right bar, which then folds to its strip.
-document.body.append(top, el("div", { class: "frame" }, rail, el("main", { class: "main" }, chatHead, agentsStrip, strips, log, composer, screen), divider, pane, side, strip), aside.root, said, viewer);
+document.body.append(top, el("div", { class: "frame" }, rail, el("main", { class: "main" }, chatHead, agentsStrip, strips, log, composer, screen), divider, pane, side, strip), aside.popover, aside.root, said, viewer);
 redraw.rail = drawRail;
 redraw.focus = focusBox;
 
@@ -111,6 +113,7 @@ function on(e) {
         }
     }
     else if (e.type === "status") { redraw.blank(); drawComposer(); }
+    else if (e.type === "queue") { drawComposer(); return; }
     else if (e.type === "chats") { drawRail(); drawHead(); }
     else if (e.type !== "turn" && e.type !== "last") { drawHead(); drawRail(); drawComposer(); } // allow, app
     if (e.type !== "turn" && !touched.size) drawAgain(); // items yet to be drawn: with them, at the next frame

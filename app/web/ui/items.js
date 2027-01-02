@@ -176,7 +176,7 @@ function call(item, n) {
     const line = [el("span", { class: "verb", "data-verb": verb }, verb), el("span", { class: "about", title: shown.title }, exact(shown.text)),
         el("span", { class: "went " + (item.job && item.state === "done" ? jobKind(item.job) : item.state) + (item.undone ? " undone" : "") }, outcome(item)), opener(item)];
     // Open by itself: a question, a failure, a command while it runs (in the background too), a file while the model writes it.
-    const live = item.job?.state === "running";
+    const live = item.job?.state === "running" || (item.name === "Agent" && item.sub?.state === "running");
     const open = asking || item.state === "error" || live || (item.state === "running" && (item.name === "Bash" || item.name === "Agent")) || (item.state === "writing" && (item.name === "Write" || item.name === "Edit"));
     const node = fold(n, "tool " + item.state + (live ? " job-live" : ""), open, line, body);
     node.dataset.id = item.id;
@@ -192,20 +192,37 @@ function makeSubCard(sub) {
     const thinkPre = el("pre", { class: "out sub-think-pre" });
     const thinkSum = el("summary", {}, "Thinking");
     const think = el("details", { class: "sub-think", hidden: true }, thinkSum, thinkPre);
-    const card = el("div", { class: "sub-card" }, meta, toolsBox, out, think);
+    const stopBtn = el("button", { type: "button", class: "btn small sub-stop", hidden: true, onclick: async (e) => {
+        const id = e.currentTarget.dataset.jobId;
+        if (!id) return;
+        e.currentTarget.disabled = true;
+        await post("/api/subagents/stop", { id }).catch(() => {});
+    } }, "Stop sub-agent");
+    const card = el("div", { class: "sub-card" }, el("div", { class: "sub-head" }, meta, stopBtn), toolsBox, out, think);
     updateSubCard(card, sub);
     return card;
 }
 
 function updateSubCard(card, sub) {
     const meta = card.querySelector(".sub-meta");
+    const stopBtn = card.querySelector(".sub-stop");
     const toolsBox = card.querySelector(".sub-tools");
     const out = card.querySelector(".sub-out");
     const think = card.querySelector(".sub-think");
+    const thinkSum = think.querySelector("summary");
     const thinkPre = card.querySelector(".sub-think-pre");
-    const parts = [`slot #${sub.slotId}`, `step ${sub.step}`, sub.phase, `${sub.chunks} chunks`];
+    const parts = [];
+    if (sub.jobId) parts.push(`#${sub.jobId}`);
+    parts.push(`slot #${sub.slotId}`, `step ${sub.step}`, sub.phase, `${sub.chunks} chunks`);
+    if (sub.maxCtx) parts.push(`ctx ${sub.maxCtx >= 1000 ? `${(sub.maxCtx / 1000).toFixed(1)}k` : sub.maxCtx}`);
     if (sub.truncated) parts.push("truncated");
     put(meta, parts.join(" · "));
+    if (stopBtn) {
+        const runningSub = sub.state === "running" && !!sub.jobId;
+        stopBtn.hidden = !runningSub;
+        stopBtn.dataset.jobId = sub.jobId ?? "";
+        if (runningSub) stopBtn.disabled = false;
+    }
     const tList = sub.tools ?? [];
     const tKey = tList.join("|");
     if (toolsBox.dataset.key !== tKey) {
@@ -218,7 +235,11 @@ function updateSubCard(card, sub) {
     out.hidden = !text;
     const hasThink = !!sub.reasoning?.trim();
     think.hidden = !hasThink;
-    if (hasThink) put(thinkPre, sub.reasoning);
+    if (hasThink) {
+        const tc = sub.thinkingChars || sub.reasoning.length;
+        put(thinkSum, `Thinking (${tc >= 1000 ? `${(tc / 1000).toFixed(1)}k` : tc} chars)`);
+        put(thinkPre, sub.reasoning);
+    }
 }
 
 /** Updates a running `Agent` row in place without rebuilding its DOM node (keeps spinner & details open-state smooth). */
@@ -226,6 +247,7 @@ export function patchSub(node, item) {
     if (item?.name !== "Agent" || !item.sub) return false;
     const card = node?.querySelector?.(".sub-card");
     if (!card) return false;
+    node.classList.toggle("job-live", item.sub.state === "running");
     updateSubCard(card, item.sub);
     return true;
 }
