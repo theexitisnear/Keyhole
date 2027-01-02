@@ -470,6 +470,27 @@ impl Coordinator {
     }
 }
 
+/// Asymmetric KV context partition aligned on blocks of 4 (`BLK = 4`):
+/// - `slot 0` (`main`): keeps the largest share (`ctx - sub_cap * (n_slots - 1)`), so the primary
+///   conversation keeps a deep window (e.g. 24k at `N=2, ctx=32k`, 40k at `N=4, ctx=64k`).
+/// - `slots 1..n_slots` (`sub` / `side`): compact independent windows capped at `8192` tokens.
+pub fn slot_layout(ctx: usize, n_slots: usize) -> Vec<(usize, usize)> {
+    if n_slots <= 1 {
+        return vec![(0, ctx & !3)];
+    }
+    let sub_cap = ((ctx / (n_slots + 1)) & !3).min(8192);
+    let main_cap = ctx.saturating_sub(sub_cap * (n_slots - 1)) & !3;
+    let mut out = Vec::with_capacity(n_slots);
+    let mut base = 0usize;
+    out.push((base, main_cap));
+    base += main_cap;
+    for _ in 1..n_slots {
+        out.push((base, sub_cap));
+        base += sub_cap;
+    }
+    out
+}
+
 struct LiveSlot {
     id: u64,
     slot: usize,
@@ -483,6 +504,7 @@ struct LiveSlot {
     parent_id: Option<u64>,
     cow_tokens: usize,
     kept_tokens: usize,
+    base_pos: usize,
     cap: usize,
     prompt: Vec<u32>,
     history: Vec<u32>,
@@ -490,6 +512,7 @@ struct LiveSlot {
     last_token: Option<u32>,
     generated: usize,
     max_tokens: usize,
+    pad_run: usize,
     reader: Box<dyn super::format::Reader>,
     blocks: super::messages::Blocks,
     answer: super::generate::Answer,
@@ -764,7 +787,8 @@ impl super::Server {
     pub(super) fn run_concurrent(&mut self, door: super::door::Door) -> std::io::Result<()> {
         let n_slots = self.m.multislot_slots();
         let ctx = self.m.ctx();
-        let slot_cap = (ctx / n_slots.max(1)) & !3;
+        let layout = slot_layout(ctx, n_slots);
+        let pad_tok = self.m.vocab().saturating_sub(1) as u32;
         let mut free_slots: Vec<usize> = (0..n_slots).rev().collect();
         let mut slot_cache: Vec<Vec<u32>> = vec![Vec::new(); n_slots];
         let mut active: Vec<LiveSlot> = Vec::with_capacity(n_slots);
@@ -779,12 +803,12 @@ impl super::Server {
             let infos: Vec<SlotInfo> = active
                 .iter()
                 .map(|ls| {
-                    let role = if ls.hints.ephemeral {
+                    let role = if ls.hints.ephemeral && ls.parent_id.is_some() {
                         "side"
-                    } else if ls.slot == 0 {
-                        "main"
-                    } else {
+                    } else if ls.hints.ephemeral || ls.slot != 0 {
                         "sub"
+                    } else {
+                        "main"
                     };
                     let state = if ls.prefilled { "writing" } else { "reading" };
                     let tok_s = ls
@@ -824,7 +848,12 @@ impl super::Server {
             free_slots.push(ls.slot);
         };
 
-        eprintln!("  multi-agent concurrent loop: {n_slots} slots, up to {slot_cap} tokens/slot (GET /v1/slots)");
+        let sub_desc = if n_slots > 1 {
+            format!(", sub={}x{}", layout[1].1, n_slots - 1)
+        } else {
+            String::new()
+        };
+        eprintln!("  multi-agent concurrent loop: {n_slots} slots [main={}{sub_desc}] (GET /v1/slots)", layout[0].1);
         loop {
             // Drain external cancel/park actions requested via POST /v1/slots/{id}/cancel|park.
             for (id, _action) in door.slots().drain_actions() {
@@ -871,40 +900,64 @@ impl super::Server {
                             }
                             Err(None) => continue,
                         };
+                        if free_slots.is_empty() {
+                            let _ = client.refuse(&super::wire::Refusal::new(503, "all concurrent agent slots are busy"));
+                            continue;
+                        }
+                        let is_sub = asked.hints.ephemeral || asked.hints.parent.is_some();
                         let render = if api == super::Api::Chat {
                             super::request::prompt
                         } else {
                             super::messages::prompt
                         };
-                        let r = match super::request::judged(api, self.read(&b, render), &b, &self.tok, slot_cap) {
+                        // Choose the best free slot BEFORE `judged` so main keeps its larger asymmetric window
+                        // and sub-agents stay inside compact slots 1..n_slots when available.
+                        let pre_parsed = match self.read(&b, render) {
+                            Ok(v) => v,
+                            Err(why) => {
+                                let _ = client.refuse(&why);
+                                continue;
+                            }
+                        };
+                        let prompt_len = pre_parsed.prompt.len();
+                        let best_pos = free_slots
+                            .iter()
+                            .enumerate()
+                            .max_by_key(|(_, &s)| {
+                                let (_, sc) = layout[s];
+                                let fits = prompt_len < sc;
+                                let c = &slot_cache[s];
+                                let prefix = if !is_sub
+                                    && !c.is_empty()
+                                    && c.len() < prompt_len
+                                    && pre_parsed.prompt.starts_with(c)
+                                    && self.m.multislot_slot_pos(s) == Some(c.len())
+                                {
+                                    c.len()
+                                } else {
+                                    0
+                                };
+                                let role_rank = if is_sub {
+                                    // Prefer compact sub-slots (1..n_slots) over slot 0 (main).
+                                    if s != 0 { 2 } else { 0 }
+                                } else {
+                                    // Prefer slot 0 (main's large window).
+                                    if s == 0 { 2 } else { 1 }
+                                };
+                                (fits as usize, role_rank, prefix, sc)
+                            })
+                            .map(|(idx, _)| idx)
+                            .unwrap();
+                        let chosen_slot = free_slots[best_pos];
+                        let (base_pos, raw_cap) = layout[chosen_slot];
+                        let cap = asked.hints.max_ctx.map_or(raw_cap, |m| m.min(raw_cap)) & !3;
+                        let r = match super::request::judged(api, Ok(pre_parsed), &b, &self.tok, cap) {
                             Ok(v) => v,
                             Err((_, why)) => {
                                 let _ = client.refuse(&why);
                                 continue;
                             }
                         };
-                        if free_slots.is_empty() {
-                            let _ = client.refuse(&super::wire::Refusal::new(503, "all concurrent agent slots are busy"));
-                            continue;
-                        }
-                        // Pick the free slot whose cached KV history is the longest exact prefix of r.prompt.
-                        let best_pos = free_slots
-                            .iter()
-                            .enumerate()
-                            .max_by_key(|(_, &s)| {
-                                let c = &slot_cache[s];
-                                if !c.is_empty()
-                                    && c.len() < r.prompt.len()
-                                    && r.prompt.starts_with(c)
-                                    && self.m.multislot_slot_pos(s) == Some(c.len())
-                                {
-                                    c.len()
-                                } else {
-                                    0
-                                }
-                            })
-                            .map(|(idx, _)| idx)
-                            .unwrap();
                         let slot = free_slots.swap_remove(best_pos);
                         let id = next_id;
                         next_id += 1;
@@ -912,8 +965,6 @@ impl super::Server {
                         let served_n = self.served;
                         let req_id = super::request_id(api, self.start, served_n);
                         let created = super::http::now();
-                        let cap = asked.hints.max_ctx.map_or(slot_cap, |m| m.min(slot_cap)) & !3;
-                        let base_pos = slot * slot_cap;
 
                         // 1. Live fork from an active parent slot when X-Keyhole-Parent + X-Keyhole-Fork: live match prefix.
                         let mut parent_id = None;
@@ -1000,7 +1051,10 @@ impl super::Server {
                         } else {
                             vec![]
                         };
-                        let max_tokens = r.limit.min(cap.saturating_sub(pending_pp.len()).max(1));
+                        // Always bound max_tokens against the FULL logical prompt length (not pending_pp),
+                        // otherwise KV cache reuse could let a slot step past `cap`.
+                        let used_private = if parent_id.is_some() { pending_pp.len() } else { r.prompt.len() };
+                        let max_tokens = r.limit.min(cap.saturating_sub(used_private).max(1));
                         let reader = self.format.reader(&self.tok, &r.tools, &r.prompt);
                         let history = r.prompt.clone();
                         active.push(LiveSlot {
@@ -1016,6 +1070,7 @@ impl super::Server {
                             parent_id,
                             cow_tokens,
                             kept_tokens,
+                            base_pos,
                             cap,
                             prompt: r.prompt,
                             history,
@@ -1023,6 +1078,7 @@ impl super::Server {
                             last_token: None,
                             generated: 0,
                             max_tokens,
+                            pad_run: 0,
                             reader,
                             blocks: super::messages::Blocks::default(),
                             answer: super::generate::Answer::default(),
@@ -1108,6 +1164,20 @@ impl super::Server {
             let mut done = Vec::new();
             for (&i, &tok) in tg_indices.iter().zip(next_toks.iter()) {
                 let ls = &mut active[i];
+                if tok == pad_tok {
+                    ls.pad_run += 1;
+                    if ls.pad_run >= 3 {
+                        eprintln!(
+                            "warning: slot #{} (phys={}, base={}, cap={}, pos={}, prompt={}, kept={}, count={}) hit repeated PAD token {tok}; stopping slot cleanly",
+                            ls.id, ls.slot, ls.base_pos, ls.cap, ls.history.len(), ls.prompt.len(), ls.kept_tokens, next_toks.len()
+                        );
+                        ls.can_cache = false;
+                        done.push((i, Some("stop")));
+                        continue;
+                    }
+                } else {
+                    ls.pad_run = 0;
+                }
                 let stop = stops.contains(&tok);
                 let events = ls.reader.push(tok, &crate::gguf::bytes(&self.vocab, &[tok]), stop);
                 let mut write_err = false;
@@ -1236,5 +1306,19 @@ mod tests {
         assert!(reg.request_action(7, "cancel"));
         assert!(!reg.request_action(999, "cancel"));
         assert_eq!(reg.drain_actions(), vec![(7, "cancel")]);
+    }
+
+    #[test]
+    fn asymmetric_slot_layout_aligns_and_protects_main() {
+        let l2 = slot_layout(32768, 2);
+        assert_eq!(l2, vec![(0, 24576), (24576, 8192)]);
+
+        let l4_32 = slot_layout(32768, 4);
+        assert_eq!(l4_32.len(), 4);
+        assert!(l4_32[0].1 > l4_32[1].1);
+        assert!(l4_32.iter().all(|(b, c)| b % 4 == 0 && c % 4 == 0 && b + c <= 32768));
+
+        let l4_64 = slot_layout(65536, 4);
+        assert_eq!(l4_64, vec![(0, 40960), (40960, 8192), (49152, 8192), (57344, 8192)]);
     }
 }
