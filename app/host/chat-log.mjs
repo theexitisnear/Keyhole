@@ -16,7 +16,8 @@ export function chatLog(h, chats) {
     return {
         take(text) {
             if (h.app?.claudeOpen()) [owner, served] = [null, true];
-            else if (h.busy) [owner, served] = [h.chat.id, true];
+            else if (h.activeRt?.().busy) [owner, served] = [h.chat.id, true];
+            else if (h.anyBusy?.()) [owner, served] = [h.busyChats()[0], true];
             if (!owner) {
                 if (!served) opening += text;
                 return;

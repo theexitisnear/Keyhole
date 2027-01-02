@@ -14,14 +14,14 @@ export function left(h, tell) {
         /** A command of the conversation `id` is to run. */
         runs: id => ran.add(id),
         /** Before a turn of the conversation at hand: with its first message, what the others left running ends. */
-        async clear() {
-            const id = h.chat.id, ports = h.env.listening;
-            if (h.chat.items.filter(item => item.t === "user").length === 1 && [...ran].some(other => other !== id)) {
+        async clear(rt = h.activeRt()) {
+            const id = rt.chat.id, ports = h.env.listening;
+            if (!h.anyOtherBusy?.(id) && rt.chat.items.filter(item => item.t === "user").length === 1 && [...ran].some(other => other !== id)) {
                 ran.clear();
                 const commands = await h.jobs.others(id), own = h.dev.list().map(server => server.port);
                 const servers = (await h.env.job?.servers((await ports?.open() ?? []).filter(l => !own.includes(l.port)))) ?? [];
                 const ended = [...commands, ...servers.map(port => `the server at port ${port}`)];
-                if (ended.length) tell.note("left", `Stopped what other chats left running: ${ended.join(", ")}.`);
+                if (ended.length) tell.note("left", `Stopped what other chats left running: ${ended.join(", ")}.`, rt);
             }
             ports?.begin(id);
         },

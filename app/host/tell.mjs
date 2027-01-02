@@ -19,17 +19,17 @@ export const change = (item, patch) => {
 export function tell(h) {
     const write = line => { for (const res of h.pages) res.write(line); };
     const out = event => { write(JSON.stringify(event) + "\n"); soon(); };
-    // The pieces of a text on their way to the page (`more`), which go out before any other event: it may speak of the item
-    // as they leave it.
-    let held = null, sent = 0;
-    const release = () => {
-        if (!held) return; // a snapshot, which has the whole text, is taken behind it
-        const { timer, ...event } = held;
+    const isShown = rt => !rt || rt.chat.id === h.chat.id;
+    const rtOf = rt => rt ?? h.activeRt();
+    // The pieces of a text on their way to the page (`more`), kept per conversation runtime so switching chats never drops or leaks deltas.
+    const release = (rt = h.activeRt(), silent = false) => {
+        if (!rt?.held) return;
+        const { timer, ...event } = rt.held;
         clearTimeout(timer);
-        [held, sent] = [null, Date.now()];
-        out(event);
+        [rt.held, rt.sent] = [null, Date.now()];
+        if (!silent && isShown(rt)) out(event);
     };
-    const emit = event => { release(); out(event); };
+    const emit = event => { release(h.activeRt()); out(event); };
     // Linux's window (WebKitGTK 2.52) gives the page the first piece of what has come, and the rest only once more has
     // come: an event's end waited for the next event, and for good where none followed (an update stayed at "Unpacking").
     // So a blank line, which the page passes over (web/state.js), goes out a moment after the events there, and with each
@@ -37,27 +37,50 @@ export function tell(h) {
     let after = null;
     const nudge = () => { if (!WINDOWS) write("\n"); };
     const soon = () => { if (!WINDOWS) after ??= setTimeout(() => { after = null; nudge(); }, AFTER); };
-    const add = item => { h.chat.items.push(item); emit({ type: "item", n: h.chat.items.length - 1, item }); return h.chat.items.length - 1; };
-    const patch = (n, fields) => { change(h.chat.items[n], fields); emit({ type: "patch", n, patch: fields }); };
-    const more = (n, key, piece) => {
-        h.chat.items[n][key] += piece;
-        if (held && (held.n !== n || held.key !== key)) release();
-        if (held) held.text += piece;
-        else held = { type: "delta", n, key, text: piece, timer: setTimeout(release, Math.max(0, sent + GATHER - Date.now())) };
+    const chatStates = () => {
+        const busyList = h.busyChats(), askList = h.askingChats();
+        const busyKey = JSON.stringify(busyList), askKey = JSON.stringify(askList);
+        if (busyKey !== h.shownBusy) emit({ type: "busyChats", busyChats: JSON.parse((h.shownBusy = busyKey)) });
+        if (askKey !== h.shownAsking) emit({ type: "askingChats", askingChats: JSON.parse((h.shownAsking = askKey)) });
+    };
+    const add = (item, rt) => {
+        const r = rtOf(rt);
+        r.chat.items.push(item);
+        const n = r.chat.items.length - 1;
+        if (isShown(r)) emit({ type: "item", n, item });
+        return n;
+    };
+    const patch = (n, fields, rt) => {
+        const r = rtOf(rt);
+        if (n < 0 || !r.chat.items[n]) return;
+        change(r.chat.items[n], fields);
+        if (isShown(r)) emit({ type: "patch", n, patch: fields });
+    };
+    const more = (n, key, piece, rt) => {
+        const r = rtOf(rt);
+        r.chat.items[n][key] += piece;
+        if (!isShown(r)) return;
+        if (r.held && (r.held.n !== n || r.held.key !== key)) release(r);
+        if (r.held) r.held.text += piece;
+        else r.held = { type: "delta", n, key, text: piece, timer: setTimeout(() => release(r), Math.max(0, r.sent + GATHER - Date.now())) };
     };
     /** The items from the `n`th on taken away: a reply dropped, its message sent again (message.mjs). */
-    const drop = n => { h.chat.items.length = n; emit({ type: "again", n }); };
-    const note = (kind, words) => add({ t: "note", kind, text: words });
+    const drop = (n, rt) => {
+        const r = rtOf(rt);
+        r.chat.items.length = n;
+        if (isShown(r)) emit({ type: "again", n });
+    };
+    const note = (kind, words, rt) => add({ t: "note", kind, text: words }, rt);
 
     // What the page shows of the engine: the log's words, and until the engine answers, how far its start is.
     const view = () => {
-        const v = h.status.view(), app = h.app;
+        const v = h.status.view(), app = h.app, r = h.activeRt();
         const state = app?.word() || (v.ended ? "The engine has stopped" : h.ready ? (/^(|Starting)$/.test(v.state) ? "Ready" : v.state)
             : v.state === "Starting" ? "Starting" : v.started ? "Loading the model" : "Waiting for the engine");
         // `served`: where other programs reach the engine, its model's id and its whole context, and where another device's
         // do, with the key they need (web/screens/connect.js).
         const ready = h.ready && !v.ended && (!app || app.looking());
-        return { ...v, state, ready, sees: h.env.sees, used: h.used || v.used, room: h.ctx, served: ready && h.served?.ctx ? { url: h.engine.origin, ...h.served, lan: app?.lan() ?? null } : null };
+        return { ...v, state, ready, sees: h.env.sees, used: r.used || v.used, room: h.ctx, served: ready && h.served?.ctx ? { url: h.engine.origin, ...h.served, lan: app?.lan() ?? null } : null };
     };
     /** The status, if it has changed since the page was last told. */
     const status = () => {
@@ -65,29 +88,45 @@ export function tell(h) {
         if (now !== h.shown) emit({ type: "status", status: JSON.parse((h.shown = now)) });
     };
     // Which item is the message that can be sent again or edited (message.mjs), if there is one: with each turn's end.
-    const last = () => h.last?.() ?? null;
-    const working = on => { h.busy = on; if (!on) emit({ type: "last", last: last() }); emit({ type: "busy", busy: h.busy }); };
+    const last = (rt = h.activeRt()) => h.last?.(rt.chat) ?? null;
+    const working = (on, rt) => {
+        const r = rtOf(rt);
+        r.busy = on;
+        chatStates();
+        if (isShown(r)) {
+            if (!on) emit({ type: "last", last: last(r) });
+            emit({ type: "busy", busy: r.busy });
+        }
+    };
 
-    // The turn, as the status line over the message box tells it: when it began; the tokens its replies wrote (each
-    // finished reply's by its usage, the one being written by the engine's log, which says so about twice a second);
-    // how long its replies were being written, by this program's clock from a reply's first block to its end (the
-    // engine picks the first token with the prompt's last step, so that is the engine's own measure, to a token);
-    // while the engine reads the prompt of the request in flight, how many of its tokens it reads and, once it has read a piece
-    // of them, about how many seconds the rest takes; and once it has
-    // ended, how long it took and how it ended. `h.flying`: the request in flight, by the id its stream carries.
-    const turnView = () => {
-        const { tally, flying } = h;
+    // The turn, as the status line over the message box tells it: per conversation runtime.
+    const turnView = (rt) => {
+        const r = rtOf(rt), { tally, flying } = r;
         if (!tally) return null;
         const live = h.status.live(), mine = !!flying && live.id === flying.id;
-        return { since: tally.since, written: tally.written + (mine ? live.written : 0), wrote: tally.wrote, ...(h.effort && h.effort !== h.opts.effort && { effort: h.effort }), // another is chosen for the next message
+        return { since: tally.since, written: tally.written + (mine ? live.written : 0), wrote: tally.wrote, ...(r.effort && r.effort !== h.opts.effort && { effort: r.effort }), // another is chosen for the next message
             ...(mine && !flying.begun && live.reading && { reading: live.reading, ...(live.left != null && { left: Math.round(live.left) }) }), ...(tally.took !== undefined && { took: tally.took, how: tally.how }) };
     };
-    const told = () => { const now = JSON.stringify(turnView()); if (now !== h.toldTurn) emit({ type: "turn", turn: JSON.parse((h.toldTurn = now)) }); };
+    const told = (rt) => {
+        const r = rtOf(rt);
+        if (!isShown(r)) return;
+        const now = JSON.stringify(turnView(r));
+        if (now !== r.toldTurn) emit({ type: "turn", turn: JSON.parse((r.toldTurn = now)) });
+    };
 
     const listed = () => emit({ type: "chats", chats: h.chats });
-    const snapshot = () => release() ?? ({ type: "state", chat: { id: h.chat.id, title: h.chat.title, folder: h.chat.folder, items: h.chat.items }, last: last(), busy: h.busy,
-        queue: (h.queue?.get(h.chat.id) ?? []).map(({ id, text, at, pictures }) => ({ id, text, at, images: pictures?.length ?? 0 })),
-        allow: h.allowed.all, folder: h.root, wide: h.allowed.wide, effort: h.opts.effort, status: view(), turn: turnView(), chats: h.chats, files: h.files?.() ?? null, preview: h.preview?.base ?? "", network: h.previewNetwork === true, version: VERSION, ...(h.app && { app: h.app.view() }) });
+    const snapshot = () => {
+        const r = h.activeRt();
+        release(r, true); // snapshot already carries full `items`
+        r.toldTurn = "";
+        const busyList = h.busyChats(), askList = h.askingChats();
+        h.shownBusy = JSON.stringify(busyList);
+        h.shownAsking = JSON.stringify(askList);
+        return { type: "state", chat: { id: r.chat.id, title: r.chat.title, folder: r.chat.folder, items: r.chat.items }, last: last(r), busy: r.busy,
+            multislot: h.multislot?.() === true, busyChats: busyList, askingChats: askList,
+            queue: (h.queue?.get(r.chat.id) ?? []).map(({ id, text, at, pictures }) => ({ id, text, at, images: pictures?.length ?? 0 })),
+            allow: h.allowed.all, folder: h.root, wide: h.allowed.wide, effort: h.opts.effort, status: view(), turn: turnView(r), chats: h.chats, files: h.files?.(r.chat) ?? null, preview: h.preview?.base ?? "", network: h.previewNetwork === true, version: VERSION, ...(h.app && { app: h.app.view() }) };
+    };
 
-    return { emit, nudge, soon, add, patch, more, drop, note, view, status, working, turnView, told, listed, snapshot };
+    return { emit, nudge, soon, add, patch, more, drop, note, view, status, working, turnView, told, listed, snapshot, chatStates };
 }

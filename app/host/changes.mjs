@@ -33,23 +33,23 @@ const explorer = (target, isFile) => {
 
 /** The changes of the host's state `h` (start.mjs), with the page's events (`tell`) and the conversations' files (`chats`). */
 export function changes(h, { tell, chats }) {
-    const list = () => (h.chat.changes ??= []);
-    const folder = () => h.chat.folder || h.root; // the conversation's: where its changes were made
-    const named = target => slash(path.relative(folder(), target));
-    const idle = () => { if (h.busy) throw fail(409, "a reply is being written: stop it first"); };
-    const told = () => tell.emit({ type: "files", files: summary() });
+    const list = (rt = h.activeRt()) => (rt.chat.changes ??= []);
+    const folder = (chat = h.chat) => chat.folder || h.root; // the conversation's: where its changes were made
+    const named = (target, chat = h.chat) => slash(path.relative(folder(chat), target));
+    const idle = () => { if (h.activeRt().busy) throw fail(409, "a reply is being written: stop it first"); };
+    const told = (rt = h.activeRt()) => { if (rt.chat.id === h.chat.id) tell.emit({ type: "files", files: summary(rt.chat) }); };
 
     /** The changes of one file, oldest first, each with its text before as it was. */
-    function of(target) {
+    function of(target, rt = h.activeRt()) {
         let after;
-        return list().filter(r => fold(r.path) === fold(target)).map(r => { const was = r.same ? after : r.before; after = r.after; return { ...r, before: was }; });
+        return list(rt).filter(r => fold(r.path) === fold(target)).map(r => { const was = r.same ? after : r.before; after = r.after; return { ...r, before: was }; });
     }
     /** Keeps a change, with its counts, and tells the page. */
-    function record(r) {
-        const last = of(r.path).at(-1), same = r.before != null && last?.after === r.before;
+    function record(r, rt = h.activeRt()) {
+        const last = of(r.path, rt).at(-1), same = r.before != null && last?.after === r.before;
         const known = r.before !== undefined && r.after !== undefined;
-        list().push({ ...r, at: Date.now(), ...(r.after !== undefined && { lines: linesOf(r.after).length }), ...(known && counts(r.before, r.after)), ...(same && { before: undefined, same: true }) });
-        told();
+        list(rt).push({ ...r, at: Date.now(), ...(r.after !== undefined && { lines: linesOf(r.after).length }), ...(known && counts(r.before, r.after)), ...(same && { before: undefined, same: true }) });
+        told(rt);
     }
     /** The file as `text` (null: no file). */
     const put = (target, text) => (text === null ? fs.rmSync(target, { force: true }) : fs.writeFileSync(target, text));
@@ -72,7 +72,7 @@ export function changes(h, { tell, chats }) {
     const state = target => { try { const { size, mtimeMs } = fs.statSync(target); return size > KEEP ? `${size} ${mtimeMs}` : sum(fs.readFileSync(target)); } catch { return ""; } };
     /** Whether a file is not as the model last read or wrote it in this conversation: changed by the person, a command or
      *  another program. False for one that it has done neither with. */
-    const stale = target => { const was = h.chat.saw?.[fold(target)]; return was !== undefined && was !== state(target); };
+    const stale = (target, chat = h.chat) => { const was = chat.saw?.[fold(target)]; return was !== undefined && was !== state(target); };
 
     /** Before a call of the model's runs: the file it names by its path in the folder (`file`, by which the page opens it)
      *  and, for a write or an edit, its text as it is (null: no file; undefined: too large, or not text). A write or an
@@ -88,15 +88,15 @@ export function changes(h, { tell, chats }) {
     }
     /** After it ran: a read is kept by its path, a write or an edit as a change. Gives whether the change can be undone
      *  (its text before was kept). */
-    function after(call, kept) {
-        (h.chat.saw ??= {})[fold(kept.path)] = state(kept.path);
+    function after(call, kept, rt = h.activeRt()) {
+        (rt.chat.saw ??= {})[fold(kept.path)] = state(kept.path);
         if (kept.read) {
-            const reads = (h.chat.reads ??= []);
-            if (!reads.some(p => fold(p) === fold(kept.path))) { reads.push(kept.path); told(); }
+            const reads = (rt.chat.reads ??= []);
+            if (!reads.some(p => fold(p) === fold(kept.path))) { reads.push(kept.path); told(rt); }
             return false;
         }
         const bytes = bytesOf(kept.path) ?? Buffer.alloc(0);
-        record({ id: call.id, by: "model", what: call.name, path: kept.path, before: kept.before, after: asText(bytes), sum: sum(bytes), size: bytes.length });
+        record({ id: call.id, by: "model", what: call.name, path: kept.path, before: kept.before, after: asText(bytes), sum: sum(bytes), size: bytes.length }, rt);
         return kept.before !== undefined;
     }
 
@@ -228,18 +228,18 @@ export function changes(h, { tell, chats }) {
 
     /** The side bar's list: the files the conversation changed, newest first, each with its last change; the files it only
      *  read in its folder, and how many it read outside it. `here`: the folder is the one the tools work in now. */
-    function summary() {
-        const root = folder(), files = new Map();
-        for (const r of list()) {
-            const key = fold(r.path), f = files.get(key) ?? { path: named(r.path), count: 0, made: r.before === null, target: r.path };
+    function summary(chat = h.chat) {
+        const root = folder(chat), files = new Map();
+        for (const r of (chat.changes ?? [])) {
+            const key = fold(r.path), f = files.get(key) ?? { path: named(r.path, chat), count: 0, made: r.before === null, target: r.path };
             f.count++;
             f.last = r;
             files.set(key, f);
         }
         const changed = [...files.values()].sort((a, b) => b.last.at - a.last.at).map(({ path: name, count, made, target, last }) => ({ path: name, count, made, at: last.at, by: last.by, what: last.what,
             undone: !!last.undone, add: last.add, del: last.del, lines: last.lines, size: last.size, gone: !fs.existsSync(target) }));
-        const reads = (h.chat.reads ?? []).filter(p => !files.has(fold(p))), inside = reads.filter(p => under(p, root));
-        return { folder: root, here: fold(root) === fold(h.root), changed, read: inside.map(named), outside: reads.length - inside.length };
+        const reads = (chat.reads ?? []).filter(p => !files.has(fold(p))), inside = reads.filter(p => under(p, root));
+        return { folder: root, here: fold(root) === fold(h.root), changed, read: inside.map(p => named(p, chat)), outside: reads.length - inside.length };
     }
 
     /** The folder in Explorer, or a file of it selected there. */

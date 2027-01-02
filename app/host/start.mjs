@@ -56,14 +56,20 @@ export async function start(opts) {
     const allowed = { all: opts.app ? !opts.app.settings.get().asks : false, write: false, commands: new Set(), sites: new Set(), folders: [], calls: new Set(),
         wide: wide(root), ports: [port(engine)] }; // the app's setting says whether it asks at first
     let ended;
+    const initialChat = fresh(root);
+    const makeRun = chat => ({
+        chat, busy: false, abort: null, used: 0, notes: [], settle: null, tally: null, flying: null,
+        effort: null, toldTurn: "", asks: new Map(), held: null, sent: 0,
+    });
+    const runs = new Map([[initialChat.id, makeRun(initialChat)]]);
     const h = {
         opts, root, engine, ctx, allowed, token: crypto.randomBytes(32).toString("hex"),
         system: instructions(root),
         status: null, // the engine's log as the page shows it, read anew from its start for each engine the app starts (below)
-        pages: new Set(), asks: new Map(), env: { bash: opts.bash, ports: allowed.ports, sees: false, signal: null, ceiling: ceiling(root), job: opts.job === undefined ? toolJob() : opts.job,
+        pages: new Set(),
+        env: { bash: opts.bash, ports: allowed.ports, sees: false, signal: null, ceiling: ceiling(root), job: opts.job === undefined ? toolJob() : opts.job,
             listening: opts.listening === undefined ? listening(allowed.ports) : opts.listening },
-        notes: [], // what the model is told with the person's next message, each { text, call }: a change of its own that was undone (`call`: the call that made it)
-        chat: fresh(root), chats: kept(opts.chats), busy: false, abort: null, ready: false, used: 0, shown: "", settle: null, tally: null, flying: null, toldTurn: "",
+        chat: initialChat, chats: kept(opts.chats), runs, ready: false, shown: "", shownBusy: "[]", shownAsking: "[]",
         queue: new Map(), slotsMeta: { ctx: 0, main_max_ctx: 0, sub_max_ctx: 0, n_slots: 0, sub_slots: 0, aside_slots: 0 },
         leaving: null, mcp: null, app: null, next: null, // next: the new version's Keyhole.exe, started as this app quits (an update's restart)
         unclaimed: !!opts.window, // without a window the token goes to whoever started the host, on its standard output
@@ -77,6 +83,42 @@ export async function start(opts) {
         // any site with no question asked, so it is on only once the person turns it on.
         previewNetwork: false,
     };
+    h.makeRun = makeRun;
+    h.rtOf = id => runs.get(id) ?? null;
+    h.activeRt = () => {
+        let rt = runs.get(h.chat.id);
+        if (!rt) runs.set(h.chat.id, (rt = makeRun(h.chat)));
+        return rt;
+    };
+    h.busyChats = () => [...runs.values()].filter(r => r.busy).map(r => r.chat.id);
+    h.askingChats = () => [...runs.values()].filter(r => r.asks.size > 0).map(r => r.chat.id);
+    h.anyBusy = () => [...runs.values()].some(r => r.busy);
+    h.anyOtherBusy = id => [...runs.values()].some(r => r.busy && r.chat.id !== id);
+    h.focusChat = chat => {
+        const oldId = h.chat?.id;
+        if (oldId && oldId !== chat.id) {
+            const old = runs.get(oldId);
+            if (old && !old.busy && !old.asks.size) {
+                if (old.held?.timer) clearTimeout(old.held.timer);
+                old.held = null;
+                runs.delete(oldId);
+            }
+        }
+        let rt = runs.get(chat.id);
+        if (!rt) runs.set(chat.id, (rt = makeRun(chat)));
+        else if (!rt.busy) { rt.chat = chat; rt.used = 0; rt.notes = []; rt.tally = null; rt.flying = null; rt.toldTurn = ""; }
+        h.chat = rt.chat;
+        return rt;
+    };
+    // Keep legacy `h.<field>` accesses pointing at the currently viewed chat's runtime.
+    for (const key of ["busy", "abort", "used", "notes", "settle", "tally", "flying", "effort", "asks"]) {
+        Object.defineProperty(h, key, {
+            enumerable: true,
+            configurable: true,
+            get: () => h.activeRt()[key],
+            set: v => { h.activeRt()[key] = v; },
+        });
+    }
     // A file the conversation at hand may write anew with no question (tools/files.mjs, `known`): one made since its
     // first message was sent (what a command of it made: a scaffold's files, a build's), or one the model has read in it. A
     // file put back as it was before a dropped reply (changes.mjs, `takeBack`) is as new by its time and one the model does
@@ -119,6 +161,7 @@ export async function start(opts) {
     };
     const probeSlots = async () => {
         if (!h.engine?.origin) return;
+        const was = h.multislotOn;
         try {
             const r = await fetch(`${h.engine.origin}/v1/slots`);
             h.multislotOn = r.ok;
@@ -127,6 +170,7 @@ export async function start(opts) {
                 if (snap) h.slotsMeta = { ctx: snap.ctx || 0, main_max_ctx: snap.main_max_ctx || 0, sub_max_ctx: snap.sub_max_ctx || 0, n_slots: snap.n_slots || 0, sub_slots: snap.sub_slots || 0, aside_slots: snap.aside_slots || 0 };
             }
         } catch { h.multislotOn = false; }
+        if (was !== h.multislotOn && h.pages.size) h.emitMultislot?.();
     };
     probeSlots();
     setInterval(() => !h.multislotOn && h.ready && probeSlots(), 5000).unref?.();
@@ -153,30 +197,37 @@ export async function start(opts) {
     h.dev = devServers(h); // the dev servers the person starts from the preview pane (dev-server.mjs)
     const whenEnded = new Promise(resolve => (ended = resolve));
     const tell = pageEvents(h), chats = chatFiles(h, tell), mcp = mcpLink(h, tell), link = engineLink(h);
+    h.emitMultislot = () => tell.emit({ type: "multislot", multislot: h.multislot() });
     // What the engine's log says goes into the conversation whose turn it is too (chat-log.mjs), where there is a log.
     // The same incremental poll feeds app.mjs's tail and load so the log file is read once instead of twice.
     const keep = opts.log ? chatLog(h, chats) : null, readLog = () => reader(opts.log, opts.effort, text => { keep?.take(text); h.app?.onLog?.(text, h.status?.view().load ?? null); });
     h.status = readLog();
     // Background commands (jobs.mjs): each one's row on the page and in its conversation follows how it stands.
     h.jobs = jobs({ folder: path.join(path.dirname(opts.chats), "jobs"), update(job, view) {
-        const n = job.chat === h.chat.id ? h.chat.items.findIndex(item => item.id === job.call) : -1;
-        if (n >= 0) { tell.patch(n, { job: view }); if (view.state !== "running") chats.save(); }
-        else if (view.state !== "running") chats.change(job.chat, items => { const item = items.find(i => i.id === job.call); if (item) item.job = view; });
+        const rt = runs.get(job.chat);
+        if (rt) {
+            const n = rt.chat.items.findIndex(item => item.id === job.call);
+            if (n >= 0) { tell.patch(n, { job: view }, rt); if (view.state !== "running") chats.save(false, rt.chat); return; }
+        }
+        if (view.state !== "running") chats.change(job.chat, items => { const item = items.find(i => i.id === job.call); if (item) item.job = view; });
     } });
     h.env.jobs = h.jobs;
     // Background sub-agents (subagents.mjs): update the spawning Agent card AND any Check cards referencing the same jobId.
     h.subagents = subagents({ maxConcurrent: () => h.maxSubagents(), update(job, card, note) {
         const settled = job.state !== "running" && job.state !== "queued";
-        if (job.chat === h.chat.id) {
+        const rt = runs.get(job.chat);
+        if (rt) {
             let touched = false;
-            h.chat.items.forEach((item, idx) => {
+            rt.chat.items.forEach((item, idx) => {
                 if (item.name === "Agent" && (item.id === job.call || item.sub?.jobId === job.id)) {
-                    tell.patch(idx, item.id === job.call ? { sub: card, result: note } : { sub: card });
+                    tell.patch(idx, item.id === job.call ? { sub: card, result: note } : { sub: card }, rt);
                     touched = true;
                 }
             });
-            if (touched && settled) chats.save();
-        } else if (settled) {
+            if (touched && settled) chats.save(false, rt.chat);
+            if (touched) return;
+        }
+        if (settled) {
             chats.change(job.chat, items => {
                 for (const item of items) {
                     if (item.name === "Agent" && (item.id === job.call || item.sub?.jobId === job.id)) {
@@ -193,7 +244,7 @@ export async function start(opts) {
     const files = changes(h, { tell, chats });
     h.env.stale = files.stale; // a file that is not as the model last saw it, which a Write does not write over unseen (tools/files.mjs)
     h.files = files.summary; // the side bar's list of files, in every snapshot (tell.mjs)
-    h.last = () => lastSent(h.chat)?.n; // the item of the message that can be sent again, there and with each turn's end
+    h.last = (chat = h.chat) => lastSent(chat)?.n; // the item of the message that can be sent again, there and with each turn's end
     const turns = turnsOf(h, { tell, chats, link, mcp, keep, changes: files });
     // The live preview: the folder served at an origin of its own, and watched, so that a page in the preview is loaded
     // again when one of its files changes.
@@ -237,7 +288,7 @@ export async function start(opts) {
             Object.assign(h.allowed, { write: false, commands: new Set(), sites: new Set(), folders: [], calls: new Set(), wide: wide(h.root) });
             h.env.ceiling = ceiling(h.root);
             mcp.sync(); // the MCP servers run in the working folder, and the folder's own may be others: they start anew here
-            if (h.chat.items.length) Object.assign(h, { chat: fresh(h.root), used: 0, notes: [], tally: null });
+            if (h.chat.items.length) h.focusChat(fresh(h.root));
             else h.chat.folder = h.root; // one with nothing said yet moves with the tools: it is held where its first message is sent
             tell.emit(tell.snapshot());
         },
@@ -248,10 +299,10 @@ export async function start(opts) {
             updates?.changed(); // "Check for updates" turned on asks now if this launch has not, off takes the notice away
         },
         port(number) { h.engine = new URL(`http://127.0.0.1:${number}`); h.allowed.ports[0] = number; }, // the web tools never fetch it
-        started() { keep?.started(); Object.assign(h, { status: readLog(), ready: false, used: 0 }); },
+        started() { keep?.started(); Object.assign(h, { status: readLog(), ready: false }); h.activeRt().used = 0; },
         gone() { try { h.status.poll(); } catch {} Object.assign(h, { ready: false, ctx: opts.ctx || 32768 }); h.env.sees = false; }, // its log read to the end
-        busy: () => h.busy,
-        abort: () => h.abort?.abort(),
+        busy: () => h.anyBusy(),
+        abort: () => { for (const r of runs.values()) r.abort?.abort(); },
         wide: dir => wide(dir),
         say: line => h.log(line),
         mcp: () => mcp.view(), // the MCP servers as the page shows them
@@ -298,7 +349,7 @@ export async function start(opts) {
             spawn(h.next, given, { cwd: path.dirname(h.next), detached: true, stdio: "ignore" }).on("error", e => h.log(`update: the new version did not start (${e.message})`)).unref();
             h.next = null;
         }
-        h.abort?.abort();
+        for (const r of runs.values()) r.abort?.abort();
         h.subagents?.stopAll(h.engine?.origin);
         for (const res of h.pages) res.end();
         h.pages.clear(); // a turn that is still ending has no page left to tell

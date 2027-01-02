@@ -103,8 +103,8 @@ export function chats(h, tell) {
      *  ends as it would. Gives whether it was written. `less`: something was taken out of it (message.mjs): pictures it no
      *  longer names leave its folder. */
     let unsaved = "";
-    function save(less = false) {
-        const chat = h.chat, dir = picturesOf(chat.id);
+    function save(less = false, chat = h.chat) {
+        const dir = picturesOf(chat.id);
         let text;
         if (!chat.items.length) return true;
         try {
@@ -116,7 +116,7 @@ export function chats(h, tell) {
             h.log(`chats: a conversation could not be saved (${e.code ?? e.name ?? "error"})`);
             if (unsaved !== chat.id) {
                 unsaved = chat.id;
-                tell.note("error", `This conversation could not be saved: ${e.message}. It is kept while Keyhole is open and saved again with its next change.`);
+                tell.note("error", `This conversation could not be saved: ${e.message}. It is kept while Keyhole is open and saved again with its next change.`, h.rtOf?.(chat.id) ?? undefined);
             }
             return false;
         }
@@ -154,7 +154,7 @@ export function chats(h, tell) {
     /** Changes the items of a kept conversation that is not the one shown (a background job of it has ended, jobs.mjs).
      *  Its pictures stay the names its file holds. */
     function change(id, fn) {
-        if (id === h.chat.id) return;
+        if (id === h.chat.id || h.rtOf?.(id)) return;
         try {
             const kept = JSON.parse(fs.readFileSync(place(id), "utf8"));
             fn(kept.items);

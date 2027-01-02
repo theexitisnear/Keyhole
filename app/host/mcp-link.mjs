@@ -43,7 +43,7 @@ export function mcpLink(h, tell) {
      *  most for those still starting (`signal`: the turn's Stop), and what the model is offered of those that are ready.
      *  Each conversation is told once of a server that failed, and at each message of one it goes without because it is
      *  still starting. */
-    async function prepare(signal) {
+    async function prepare(signal, rt = h.activeRt()) {
         sync();
         const on = chosen();
         await p.wait(on, h.opts.mcpWait ?? WAIT, signal);
@@ -51,10 +51,10 @@ export function mcpLink(h, tell) {
         const view = p.view(), listed = new Map(all().list.map(s => [s.name, s]));
         for (const name of on) {
             const v = view[name], why = v?.state === "failed" ? v.why : !v ? listed.get(name)?.why || (listed.has(name) ? "" : "it is no longer in Claude Code's configuration or the app's list") : "";
-            const key = `${h.chat.id} ${name}`;
-            if (why && toldFailed.get(key) !== why) { toldFailed.set(key, why); tell.note("error", `The MCP server ${name} could not be used: ${why}. The model goes on without it.`); }
+            const key = `${rt.chat.id} ${name}`;
+            if (why && toldFailed.get(key) !== why) { toldFailed.set(key, why); tell.note("error", `The MCP server ${name} could not be used: ${why}. The model goes on without it.`, rt); }
             else if (!why) toldFailed.delete(key);
-            if (v?.state === "starting") tell.note("mcp", `The MCP server ${name} is still starting: its tools come with a later message.`);
+            if (v?.state === "starting") tell.note("mcp", `The MCP server ${name} is still starting: its tools come with a later message.`, rt);
         }
         const ready = links(), was = h.mcp?.offer;
         h.mcp = ready.length ? { offer: offer(ready, { chars: room(h.ctx) }) } : null;
@@ -165,9 +165,9 @@ export function mcpLink(h, tell) {
     return {
         prepare, call, view, routes, chosen,
         /** The tools allowed in the conversation at hand, and in every conversation ("SERVER/TOOL"). */
-        allowedHere: () => chatTools.get(h.chat.id) ?? new Set(),
+        allowedHere: (chatId = h.chat.id) => chatTools.get(chatId) ?? new Set(),
         always,
-        allowHere(key) { chatTools.set(h.chat.id, new Set([...(chatTools.get(h.chat.id) ?? []), key])); },
+        allowHere(key, chatId = h.chat.id) { chatTools.set(chatId, new Set([...(chatTools.get(chatId) ?? []), key])); },
         allowAlways(key) {
             const s = settings();
             try { s.set({ mcpAlways: [...new Set([...s.get().mcpAlways, key])] }); told(); } catch { this.allowHere(key); } // without the app, or a list at its most: this chat at least

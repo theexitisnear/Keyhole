@@ -36,8 +36,10 @@ const about = c => [c.title || "Untitled", new Date(c.updated).toLocaleString([]
 /** A conversation's row: open it, or delete it (a second click within 3 s). */
 function row(c) {
     const st = page.state, here = c.id === st.chat.id;
-    return el("div", { class: "chat" + (here ? " here" : "") },
-        el("button", { type: "button", class: "open", disabled: st.busy && !here, title: about(c),
+    const isBusy = (st.busyChats ?? []).includes(c.id), isAsking = (st.askingChats ?? []).includes(c.id);
+    const canSwitch = st.multislot === true || !st.busy;
+    return el("div", { class: "chat" + (here ? " here" : "") + (isBusy ? " running" : "") + (isAsking ? " asking" : "") },
+        el("button", { type: "button", class: "open", disabled: !canSwitch && !here, title: about(c),
             onclick: async () => {
                 if (!here && !(await mayLeave())) return;
                 document.body.classList.remove("show-rail");
@@ -45,8 +47,11 @@ function row(c) {
                 if (here) return;
                 const answer = await post("/api/open", { id: c.id });
                 if (answer.status !== 200) { page.hint = `Not opened: ${answer.error}.`; redraw.composer(); }
-            } }, el("span", { class: "title" }, c.title || "Untitled"), el("span", { class: "when" }, when(c.updated))),
-        el("button", { type: "button", class: "drop", title: "Delete this conversation", "aria-label": `Delete the conversation “${c.title}”`, disabled: st.busy && here,
+            } }, el("span", { class: "title" }, c.title || "Untitled"),
+            isAsking ? el("span", { class: "chat-badge asking", title: "Waiting for your answer" }, "?")
+                : isBusy ? el("span", { class: "chat-dot", title: "Generating in background", "aria-label": "Generating" }) : null,
+            el("span", { class: "when" }, when(c.updated))),
+        el("button", { type: "button", class: "drop", title: "Delete this conversation", "aria-label": `Delete the conversation “${c.title}”`, disabled: isBusy || (st.busy && here),
             onclick: e => (e.target.dataset.sure ? post("/api/delete", { id: c.id })
                 : ((e.target.dataset.sure = "1"), (e.target.textContent = "Delete?"), setTimeout(() => { delete e.target.dataset.sure; e.target.textContent = "×"; }, 3000))) }, "×"));
 }
@@ -57,11 +62,11 @@ function row(c) {
 let drawnFor = "";
 export function drawRail() {
     const st = page.state;
-    const key = JSON.stringify([st.busy, st.chat.id, st.chats, query, new Date().toDateString(), st.version]);
+    const key = JSON.stringify([st.busy, st.multislot, st.busyChats, st.askingChats, st.chat.id, st.chats, query, new Date().toDateString(), st.version]);
     if (key === drawnFor) return;
     drawnFor = key;
     [version.textContent, version.title] = [st.version ?? "", st.version ? `Keyhole ${st.version}` : ""];
-    newChat.disabled = st.busy;
+    newChat.disabled = st.multislot !== true && st.busy;
     const shown = st.chats.filter(c => !query || (c.title || "Untitled").toLowerCase().includes(query));
     const groups = [];
     for (const c of shown) {

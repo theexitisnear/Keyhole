@@ -33,7 +33,7 @@ export function lastSent(chat) {
 /** The calls that send a message, for the host's state `h` (start.mjs), with the page's events, the conversations' files, the
  *  turns and the record of what the calls did to files. */
 export function messages(h, { tell, chats, turns, changes }) {
-    const idle = () => { if (h.busy) throw fail(409, "a reply is being written: stop it first"); };
+    const idle = () => { if (h.activeRt().busy) throw fail(409, "a reply is being written: stop it first"); };
     /** Refuses a message that cannot be sent now. */
     function sendable(words, pictures) {
         const app = h.app;
@@ -45,8 +45,8 @@ export function messages(h, { tell, chats, turns, changes }) {
 
     /** Puts a message into the conversation: into what the model is sent first, and on the page only once it is there, so
      *  that the page never shows a message the model was not sent. */
-    function put(words, pictures) {
-        const chat = h.chat;
+    function put(words, pictures, rt = h.activeRt()) {
+        const chat = rt.chat;
         chat.before = { skills: chat.skills ?? [], reads: chat.reads?.length ?? 0, saw: { ...chat.saw } }; // what the model had by then, for a message sent again
         // The skills this message asks for (skills.mjs): "/NAME" at its start, sent each time; a skill named in it,
         // once a conversation. Their instructions go before the person's words.
@@ -54,28 +54,29 @@ export function messages(h, { tell, chats, turns, changes }) {
             try { return [{ name: w.skill.name, text: sent(w.skill) }]; } catch { return []; }
         });
         const ended = [h.jobs?.told(chat.id, true), h.subagents?.told(chat.id)].filter(Boolean).join("\n\n"); // background jobs & sub-agents that ended since last told
-        turns.push("user", [...[...h.notes.map(note => note.text), ...(ended ? [ended] : [])].map(text => ({ type: "text", text })), ...pictures.map(source => ({ type: "image", source: { type: "base64", ...source } })),
-            ...taken.map(s => ({ type: "text", text: s.text })), ...(words.trim() ? [{ type: "text", text: words }] : [])]);
-        h.notes = [];
+        turns.push("user", [...[...rt.notes.map(note => note.text), ...(ended ? [ended] : [])].map(text => ({ type: "text", text })), ...pictures.map(source => ({ type: "image", source: { type: "base64", ...source } })),
+            ...taken.map(s => ({ type: "text", text: s.text })), ...(words.trim() ? [{ type: "text", text: words }] : [])], rt);
+        rt.notes = [];
         chat.title ||= titled(words) || "A picture";
         chat.skills = [...new Set([...chat.before.skills, ...taken.map(s => s.name)])];
-        tell.add({ t: "user", text: words, at: Date.now(), ...(pictures.length && { pictures }) }); // `at`: when it was sent, in ms
-        for (const s of taken) tell.add({ t: "note", kind: "skill", text: `The skill ${s.name} goes to the model with this message.` });
+        tell.add({ t: "user", text: words, at: Date.now(), ...(pictures.length && { pictures }) }, rt); // `at`: when it was sent, in ms
+        for (const s of taken) tell.add({ t: "note", kind: "skill", text: `The skill ${s.name} goes to the model with this message.` }, rt);
     }
-    const go = dropped => { turns.turn(dropped).catch(() => h.log("a turn ended with a failure of the host's own")); };
+    const go = (dropped, rt = h.activeRt()) => { turns.turn(dropped, rt).catch(() => h.log("a turn ended with a failure of the host's own")); };
     const queueList = chatId => (h.queue?.get(chatId) ?? []).map(({ id, text, at, pictures }) => ({ id, text, at, images: pictures?.length ?? 0 }));
     const emitQueue = chatId => { if (chatId === h.chat.id) tell.emit({ type: "queue", queue: queueList(chatId) }); };
     let qSeq = 1;
-    h.drainQueue = () => {
-        if (h.busy) return;
-        const list = h.queue?.get(h.chat.id);
+    h.drainQueue = (chatId = h.chat.id) => {
+        const rt = h.rtOf?.(chatId) ?? (chatId === h.chat.id ? h.activeRt() : null);
+        if (!rt || rt.busy) return;
+        const list = h.queue?.get(chatId);
         if (!list?.length || !tell.view().ready) return;
         const next = list.shift();
-        if (!list.length) h.queue.delete(h.chat.id);
-        emitQueue(h.chat.id);
-        put(next.text, next.pictures);
-        chats.save();
-        go();
+        if (!list.length) h.queue.delete(chatId);
+        emitQueue(chatId);
+        put(next.text, next.pictures, rt);
+        chats.save(false, rt.chat);
+        go(undefined, rt);
     };
 
     /** Takes the last message (`last`, where `lastSent` found it) and all that came after it out of the conversation, with
@@ -125,10 +126,11 @@ export function messages(h, { tell, chats, turns, changes }) {
             if (images.some(i => !Object.values(PICTURES).includes(i?.media_type) || typeof i.data !== "string" || !/^[A-Za-z0-9+/]*=*$/.test(i.data))) throw fail(400, "a picture is png, jpeg, gif or bmp, in base64");
             const pictures = images.map(i => ({ media_type: i.media_type, data: i.data }));
             sendable(words, pictures);
-            if (!h.busy) {
-                put(words, pictures);
-                chats.save();
-                go();
+            const rt = h.activeRt();
+            if (!rt.busy) {
+                put(words, pictures, rt);
+                chats.save(false, rt.chat);
+                go(undefined, rt);
                 return { queued: false, queue: queueList(chatId) };
             }
             const list = h.queue.get(chatId) ?? [];

@@ -13,9 +13,10 @@ import { shellClose } from "./shell.mjs";
 /** The calls of the host's state `h` (start.mjs), with its parts: the page's events, the conversations' files, the turns,
  *  the record of what the calls did to files, and the MCP servers. */
 export function routes(h, { tell, chats, turns, changes, mcp }) {
-    const idle = () => { if (h.busy) throw fail(409, "a reply is being written: stop it first"); };
-    // A turn is a conversation's: with another conversation the status line starts quiet.
-    const begin = chat => { Object.assign(h, { chat, used: 0, notes: [], tally: null }); tell.emit(tell.snapshot()); };
+    const idle = () => { if (h.activeRt().busy) throw fail(409, "a reply is being written: stop it first"); };
+    const canSwitch = () => { if (!h.multislot?.()) idle(); };
+    // A turn belongs to its chat runtime (`rt`); switching chats keeps running turns alive in `h.runs`.
+    const begin = chat => { h.focusChat(chat); tell.emit(tell.snapshot()); };
     const api = {
         // The token is handed to the window's page once after each start, and to nobody after that: it is in no
         // address and no command line, where a command the person allows could read it from the list of processes.
@@ -34,7 +35,7 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
             req.on("close", () => { h.pages.delete(res); if (!h.pages.size && h.opts.window) h.leaving = setTimeout(h.quit, 5000); });
         },
         ...messages(h, { tell, chats, turns, changes }), // the person's message sent, and the last one sent again: message.mjs
-        "POST /api/stop": () => { h.abort?.abort(); return {}; },
+        "POST /api/stop": () => { h.activeRt().abort?.abort(); return {}; },
         // A file's text, its changes, a save of the person's, an undo (of a call's row, or of a change in the pane), and
         // the folder in Explorer: changes.mjs.
         ...changes.routes,
@@ -91,18 +92,27 @@ export function routes(h, { tell, chats, turns, changes, mcp }) {
             } catch (e) { throw fail(409, e.message); }
             return opencodeState(served);
         },
-        "POST /api/new": () => { idle(); begin(fresh(h.root)); return {}; },
-        "POST /api/open": b => { idle(); const chat = chats.load(String(b.id)); h.jobs?.settle(chat); begin(chat); return {}; },
+        "POST /api/new": () => { canSwitch(); begin(fresh(h.root)); return {}; },
+        "POST /api/open": b => {
+            canSwitch();
+            const id = String(b.id), live = h.rtOf?.(id);
+            if (live) { begin(live.chat); return {}; }
+            const chat = chats.load(id);
+            h.jobs?.settle(chat);
+            begin(chat);
+            return {};
+        },
         // A background job's Stop, from its row (jobs.mjs): the model is told with the next step or message.
         "POST /api/jobs/stop": async b => {
             try { await h.jobs.stop(Math.trunc(Number(b.n)), { chat: h.chat.id, by: "user" }); } catch (e) { throw fail(400, e.message); }
             return {};
         },
         "POST /api/delete": b => {
+            if (h.rtOf?.(b.id)?.busy) throw fail(409, "a reply is being written in this conversation: stop it first");
             if (b.id === h.chat.id) {
-                idle();
-                Object.assign(h, { chat: fresh(h.root), used: 0, notes: [], tally: null }); // an undo's note was about the conversation that is gone
+                h.focusChat(fresh(h.root));
             }
+            h.runs?.delete(b.id);
             h.subagents?.stopChat(b.id, h.engine?.origin);
             h.queue?.delete(b.id);
             chats.remove(b.id);

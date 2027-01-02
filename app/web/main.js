@@ -114,6 +114,7 @@ function on(e) {
     }
     else if (e.type === "status") { redraw.blank(); drawComposer(); }
     else if (e.type === "queue") { drawComposer(); return; }
+    else if (e.type === "busyChats" || e.type === "askingChats" || e.type === "multislot") { drawRail(); drawTop(); return; }
     else if (e.type === "chats") { drawRail(); drawHead(); }
     else if (e.type !== "turn" && e.type !== "last") { drawHead(); drawRail(); drawComposer(); } // allow, app
     if (e.type !== "turn" && !touched.size) drawAgain(); // items yet to be drawn: with them, at the next frame

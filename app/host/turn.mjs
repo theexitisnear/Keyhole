@@ -1,7 +1,8 @@
 // A turn: the model's replies and the calls they make, until a reply makes none, the person stops it, or something
 // fails. A reply is streamed from the engine; a call runs after the person's word where `decide` wants it; the
 // conversation is summarised when the context would leave a reply too little room.
-import { file } from "../common.mjs";
+import fs from "node:fs";
+import { file, fold } from "../common.mjs";
 import { elsewhere, misplaced } from "../tools/files.mjs";
 import { TOOLS } from "../tools/index.mjs";
 import { words as wordsOf } from "../tools/words.mjs";
@@ -9,6 +10,7 @@ import { reply } from "../web/figures.js";
 import { decide } from "./allow.mjs";
 import { beneath, broke, events, shed } from "./engine-link.mjs";
 import { MOST } from "./jobs.mjs";
+import { sent, skills } from "./skills.mjs";
 
 /** The ask for a summary of `words` words at most; `kept`: the last messages that stay word for word after it, which it
  *  need not tell again. */
@@ -56,30 +58,30 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
     // to KEEP tokens, stay word for word, and with the summary are what the engine reads again afterwards, at about
     // 100 tokens a second. A compaction comes when a reply would have less than LEAST: the thinking's cap at medium
     // effort, and a call after it; nearer the end, a reply at a higher effort thinks at most half of the room it has.
-    const plan = () => ({ REPLY: reply(h.ctx, h.effort ?? h.opts.effort), SUMMARY: Math.min(h.ctx >> 3, 4096), KEEP: Math.min(h.ctx >> 3, 8192), LEAST: Math.min(h.ctx >> 3, 4096) });
+    const plan = (rt = h.activeRt()) => ({ REPLY: reply(h.ctx, rt.effort ?? h.opts.effort), SUMMARY: Math.min(h.ctx >> 3, 4096), KEEP: Math.min(h.ctx >> 3, 8192), LEAST: Math.min(h.ctx >> 3, 4096) });
     const allow = all => { h.allowed.all = all; tell.emit({ type: "allow", allow: all }); };
-    const settled = fields => { tell.patch(h.settle.n, { state: "done", ...fields }); h.settle = null; }; // the note of a compaction or of a shed, once the engine has read again
+    const settled = (fields, rt = h.activeRt()) => { tell.patch(rt.settle.n, { state: "done", ...fields }, rt); rt.settle = null; }; // the note of a compaction or of a shed, once the engine has read again
     // The engine makes room by itself for the next request (`shed`): a note of its own from the count that says so until
     // the reply begins, which is how long the engine reads again. The reply's own numbers replace the count's.
-    const making = made => {
-        if (h.settle?.shed) return tell.patch(h.settle.n, made);
-        if (h.settle) settled({});
-        h.settle = { n: tell.add({ t: "note", kind: "shed", state: "reading", text: "", ...made }), since: Date.now(), shed: true };
-        h.tally.sheds++;
+    const making = (made, rt = h.activeRt()) => {
+        if (rt.settle?.shed) return tell.patch(rt.settle.n, made, rt);
+        if (rt.settle) settled({}, rt);
+        rt.settle = { n: tell.add({ t: "note", kind: "shed", state: "reading", text: "", ...made }, rt), since: Date.now(), shed: true };
+        rt.tally.sheds++;
     };
-    const push = (role, content) => (h.chat.messages.at(-1)?.role === role ? h.chat.messages.at(-1).content.push(...content) : h.chat.messages.push({ role, content }));
+    const push = (role, content, rt = h.activeRt()) => (rt.chat.messages.at(-1)?.role === role ? rt.chat.messages.at(-1).content.push(...content) : rt.chat.messages.push({ role, content }));
     // A call's id, unused in this conversation. The engine numbers its requests from 1 at each start (`toolu_N_K`), so a
     // conversation that goes on after the engine was started again, or that is opened again in a later session, would
     // otherwise hold two calls of one id, and an undo or an answer would find the other one. A repeat gets a suffix, also one
     // of a call that was dropped with its reply (message.mjs): its changes to files are still listed under its id.
     let subAskSeq = 0;
-    const unused = id => { let name = String(id || "toolu"); for (let k = 2; h.chat.items.some(item => item.id === name) || h.chat.dropped?.includes(name); k++) name = `${id}_${k}`; return name; };
+    const unused = (id, rt = h.activeRt()) => { let name = String(id || "toolu"); for (let k = 2; rt.chat.items.some(item => item.id === name) || rt.chat.dropped?.includes(name); k++) name = `${id}_${k}`; return name; };
 
     /** One reply, streamed. Its blocks go into `content` as they come, so that a reply stopped half-way keeps what
      *  it had. The page gets an item for each block, or, with `into`, the reply's text goes into that item (a
      *  summary). Gives why the reply stopped. */
-    async function stream(body, signal, content, into) {
-        h.tally.requests++;
+    async function stream(body, signal, content, into, rt = h.activeRt()) {
+        rt.tally.requests++;
         let res = await link.post("/v1/messages", { ...body, stream: true }, signal);
         if (!res.ok) {
             // The engine's context is smaller than the one this host was told: ask for what it has room for.
@@ -93,21 +95,21 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
         for await (const e of events(res.body)) {
             if (e.type === "message_start") {
                 prompt = e.message.usage.input_tokens + e.message.usage.cache_read_input_tokens;
-                h.flying = { id: String(e.message.id ?? ""), begun: 0 };
+                rt.flying = { id: String(e.message.id ?? ""), begun: 0 };
                 const made = into === undefined && shed(e.message.usage); // not inside a summary's request: its own note says that room is being made
-                if (made) making(made);
+                if (made) making(made, rt);
             } else if (e.type === "content_block_start") {
                 const b = (content[e.index] = { ...e.content_block });
                 began[e.index] = Date.now();
-                if (h.flying && !h.flying.begun) { h.flying.begun = Date.now(); tell.told(); } // the prompt is read: the reply is being written
-                if (h.settle) settled({ read_ms: Date.now() - h.settle.since }); // the shortened conversation is read (after a summary, or a shed of the engine's): the reply begins
-                if (b.type === "tool_use") [b.json, b.id] = ["", unused(b.id)];
-                if (into === undefined) items[e.index] = tell.add(b.type === "thinking" ? { t: "think", text: "" } : b.type === "text" ? { t: "text", text: "", at: Date.now() } : { t: "tool", id: b.id, name: b.name, json: "", state: "writing" });
+                if (rt.flying && !rt.flying.begun) { rt.flying.begun = Date.now(); tell.told(rt); } // the prompt is read: the reply is being written
+                if (rt.settle) settled({ read_ms: Date.now() - rt.settle.since }, rt); // the shortened conversation is read (after a summary, or a shed of the engine's): the reply begins
+                if (b.type === "tool_use") [b.json, b.id] = ["", unused(b.id, rt)];
+                if (into === undefined) items[e.index] = tell.add(b.type === "thinking" ? { t: "think", text: "" } : b.type === "text" ? { t: "text", text: "", at: Date.now() } : { t: "tool", id: b.id, name: b.name, json: "", state: "writing" }, rt);
                 else if (b.type === "text") items[e.index] = into;
             } else if (e.type === "content_block_delta") {
                 const d = e.delta, [key, piece] = d.type === "thinking_delta" ? ["thinking", d.thinking] : d.type === "text_delta" ? ["text", d.text] : d.type === "input_json_delta" ? ["json", d.partial_json] : ["signature", d.signature];
                 content[e.index][key] = key === "signature" ? piece : (content[e.index][key] ?? "") + piece;
-                if (key !== "signature" && items[e.index] !== undefined) tell.more(items[e.index], key === "json" ? "json" : "text", piece);
+                if (key !== "signature" && items[e.index] !== undefined) tell.more(items[e.index], key === "json" ? "json" : "text", piece, rt);
             } else if (e.type === "content_block_stop") {
                 const b = content[e.index], n = items[e.index];
                 if (b.type === "tool_use") {
@@ -115,15 +117,15 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
                     try { input = JSON.parse(b.json || "{}"); } catch {}
                     b.bad = typeof input !== "object" || input === null || Array.isArray(input); // cut off by the reply's limit, or not what a call's arguments are
                     b.input = b.bad ? {} : input;
-                    if (into === undefined) tell.patch(n, { input: b.input, json: null, state: "waiting" });
-                } else if (b.type === "thinking" && into === undefined) tell.patch(n, { ms: Date.now() - began[e.index] });
+                    if (into === undefined) tell.patch(n, { input: b.input, json: null, state: "waiting" }, rt);
+                } else if (b.type === "thinking" && into === undefined) tell.patch(n, { ms: Date.now() - began[e.index] }, rt);
             } else if (e.type === "message_delta") {
                 stop = e.delta.stop_reason;
-                h.used = prompt + e.usage.output_tokens;
-                h.tally.written += e.usage.output_tokens;
-                if (h.flying?.begun) h.tally.wrote += Date.now() - h.flying.begun;
-                h.flying = null;
-                tell.told();
+                rt.used = prompt + e.usage.output_tokens;
+                rt.tally.written += e.usage.output_tokens;
+                if (rt.flying?.begun) rt.tally.wrote += Date.now() - rt.flying.begun;
+                rt.flying = null;
+                tell.told(rt);
             } else if (e.type === "error") throw new Error(e.error?.message ?? "the engine reported an error");
         }
         if (!stop) throw new Error("the engine's reply ended before its end");
@@ -133,34 +135,34 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
     /** The room for the next reply, in tokens, after a compaction if there is too little. The count is the engine's,
      *  of the prompt as it will hold it: where the engine sheds by itself (`shed`), that is the shed prompt, so a
      *  context the engine has brought down starts no compaction. The summary stays the last resort. */
-    async function fit(signal) {
-        const { REPLY, SUMMARY, LEAST } = plan();
+    async function fit(signal, rt = h.activeRt()) {
+        const { REPLY, SUMMARY, LEAST } = plan(rt);
         for (let again = false; ; again = true) {
-            const { held, made } = await link.count(signal), room = Math.min(REPLY, h.ctx - held - SUMMARY - 256);
-            h.used = held;
-            full(held);
-            if (again && h.settle) tell.patch(h.settle.n, { to: held });
+            const { held, made } = await link.count(signal, undefined, rt), room = Math.min(REPLY, h.ctx - held - SUMMARY - 256);
+            rt.used = held;
+            full(held, rt);
+            if (again && rt.settle) tell.patch(rt.settle.n, { to: held }, rt);
             if (room >= LEAST || (again && room >= 256)) {
-                if (made) making(made); // this request is the one sent next
+                if (made) making(made, rt); // this request is the one sent next
                 return room;
             }
             if (again) throw new Error("The last turns alone fill the context. Start a new conversation.");
-            await compact(signal, held);
+            await compact(signal, held, rt);
         }
     }
 
     /** Tells the person once that the conversation is near the size at which it is compacted (`fit`): FULL of it. A new
      *  conversation started then keeps what a summary would not. Told again only after the conversation has come down
      *  below CLEAR of it (a compaction). The note is the page's alone: the model is not sent it. */
-    function full(held) {
-        const { SUMMARY, LEAST } = plan(), at = h.ctx - SUMMARY - 256 - LEAST, c = h.chat;
+    function full(held, rt = h.activeRt()) {
+        const { SUMMARY, LEAST } = plan(rt), at = h.ctx - SUMMARY - 256 - LEAST, c = rt.chat;
         if (held < CLEAR * at) c.full = false;
         else if (held >= FULL * at && !c.full) {
             c.full = true;
             const num = x => x.toLocaleString("en-US");
             tell.note("full", `This conversation holds ${num(held)} tokens. At about ${num(at)} of the context's ${num(h.ctx)}, its older part is replaced by `
                 + "the model's summary of it, which keeps less than the conversation does. To keep it all, start a new conversation now and begin it "
-                + "with a short account of where the work stands.");
+                + "with a short account of where the work stands.", rt);
         }
     }
 
@@ -168,13 +170,13 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
      *  is: a conversation held at a longer context, gone on with after a start at a shorter one, whose request the engine
      *  refused. The person's own messages of what is left out stand in for it. `cuts`: where a request may begin (no call is
      *  parted from its result). By the engine's own count of each; null where not even the last of them fits. */
-    async function fitting(m, cut, cuts, most, signal) {
+    async function fitting(m, cut, cuts, most, signal, rt = h.activeRt()) {
         const from = i => {
             if (!i) return m.slice(0, cut);
             const rest = m.slice(i, cut), before = { type: "text", text: theirs(m.slice(0, i), most >> 2, "[The conversation's first part is longer than the context holds now. The person's messages of it follow, word for word, the first and the latest.]") };
             return rest[0].role === "user" ? [{ role: "user", content: [before, ...rest[0].content] }, ...rest.slice(1)] : [{ role: "user", content: [before] }, ...rest];
         };
-        const fits = async i => (await link.count(signal, from(i))).held <= most;
+        const fits = async i => (await link.count(signal, from(i), rt)).held <= most;
         if (await fits(0)) return from(0);
         const starts = cuts.filter(i => i < cut);
         let low = 0, high = starts.length; // the first start from which it fits, or none
@@ -197,8 +199,8 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
      *  thinking, called a tool and wrote no summary. Where none is written, the person's own messages stand in for it
      *  (`theirs`). The cut is before an assistant's message, or before a user's that answers no call, so no call is
      *  parted from its result. */
-    async function compact(signal, held) {
-        const { SUMMARY, KEEP } = plan(), m = h.chat.messages;
+    async function compact(signal, held, rt = h.activeRt()) {
+        const { SUMMARY, KEEP } = plan(rt), m = rt.chat.messages;
         const weigh = message => { let pictures = 0; return JSON.stringify(message, (key, value) => (value?.type === "image" ? (pictures++, undefined) : value)).length / 3 + 1024 * pictures; };
         const cuts = m.map((message, i) => i).filter(i => i > 0 && (m[i].role === "assistant" || !m[i].content.some(b => b.type === "tool_result")));
         if (!cuts.length) throw new Error("One message fills the context, so nothing can be summarised. Start a new conversation.");
@@ -209,38 +211,60 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
         const keep = Math.round(m.slice(cut).reduce((tokens, message) => tokens + weigh(message), 0));
         const whole = held + 256 + SUMMARY <= h.ctx; // the whole conversation, the ask and the summary fit
         const room = whole ? Math.min(2 * SUMMARY, h.ctx - held - 256) : SUMMARY;
-        const n = tell.add({ t: "note", kind: "compact", state: "summarising", text: "", from: held, room, keep }), t0 = Date.now();
-        const asked = whole ? m.slice() : await fitting(m, cut, cuts, h.ctx - SUMMARY - 512, signal).catch(e => { tell.patch(n, { state: "done", failed: true }); throw e; }), ask = { type: "text", text: SUMMARISE(Math.round(SUMMARY / 2.5 / 50) * 50, whole ? m.length - cut : 0) };
+        const n = tell.add({ t: "note", kind: "compact", state: "summarising", text: "", from: held, room, keep }, rt), t0 = Date.now();
+        const asked = whole ? m.slice() : await fitting(m, cut, cuts, h.ctx - SUMMARY - 512, signal, rt).catch(e => { tell.patch(n, { state: "done", failed: true }, rt); throw e; }), ask = { type: "text", text: SUMMARISE(Math.round(SUMMARY / 2.5 / 50) * 50, whole ? m.length - cut : 0) };
         if (asked?.at(-1).role === "user") asked[asked.length - 1] = { role: "user", content: [...asked.at(-1).content, ask] };
         else asked?.push({ role: "user", content: [ask] });
         const content = [];
         // Stopped or refused, no summary takes the conversation's place, and its note ends with the turn: left as it was, it
         // said "Making room" from then on, and so did the engine's state on every screen.
         try {
-            if (asked) await stream({ ...link.base(), messages: asked, max_tokens: room }, signal, content, n);
-        } catch (e) { tell.patch(n, { state: "done", failed: true }); throw e; }
+            if (asked) await stream({ ...link.base(rt), messages: asked, max_tokens: room }, signal, content, n, rt);
+        } catch (e) { tell.patch(n, { state: "done", failed: true }, rt); throw e; }
         const written = content.filter(b => b?.type === "text").map(b => b.text).join("\n").trim(), summary = written || theirs(m.slice(0, cut), SUMMARY * 3);
         const head = { type: "text", text: "[The conversation up to here was replaced by this summary of it, to make room.]\n\n" + summary }, tail = m.slice(cut);
-        h.chat.messages = tail[0].role === "user" ? [{ role: "user", content: [head, ...tail[0].content] }, ...tail.slice(1)] : [{ role: "user", content: [head] }, ...tail];
-        tell.patch(n, { state: "reading", ms: Date.now() - t0, ...(!written && { text: summary }) });
-        h.chat.skills = []; // a skill's instructions may be gone with what was summarised: named again, it is sent again
-        if (h.chat.before) h.chat.before.skills = [];
-        h.settle = { n, since: Date.now() };
-        h.tally.compactions++;
-        chats.save();
+        rt.chat.messages = tail[0].role === "user" ? [{ role: "user", content: [head, ...tail[0].content] }, ...tail.slice(1)] : [{ role: "user", content: [head] }, ...tail];
+        tell.patch(n, { state: "reading", ms: Date.now() - t0, ...(!written && { text: summary }) }, rt);
+        rt.chat.skills = []; // a skill's instructions may be gone with what was summarised: named again, it is sent again
+        if (rt.chat.before) rt.chat.before.skills = [];
+        rt.settle = { n, since: Date.now() };
+        rt.tally.compactions++;
+        chats.save(false, rt.chat);
     }
 
     /** Runs one call of the model's, after the person's word where `decide` wants it, and gives its result as the
      *  model reads it. `cut`: the reply's limit fell inside this call. `reply`: what the reply's calls have done so far
      *  (`shown`: a Show of it was given to the page; one a reply). */
-    async function act(call, signal, cut, reply = {}) {
-        const n = h.chat.items.findIndex(item => item.id === call.id), tally = h.tally;
+    async function act(call, signal, cut, reply = {}, rt = h.activeRt()) {
+        const chat = rt.chat, n = chat.items.findIndex(item => item.id === call.id), tally = rt.tally;
         // A tool of an MCP server's, by the name the model was offered it (mcp-link.mjs, app/mcp/offer.mjs), or by one that
         // find_tools gave. The turn's line counts calls by kind, these as "MCP find", "MCP describe", "MCP call": never a
         // name the model wrote.
         const offer = h.mcp?.offer, own = !TOOLS[call.name] && !!offer?.has(call.name), kind = TOOLS[call.name] ? call.name : own ? `MCP ${offer.kind(call.name)}` : "no such tool";
         const result = (content, bad) => ({ type: "tool_result", tool_use_id: call.id, content, ...(bad && { is_error: true }) });
-        const failed = (words, state = "error") => { tally.failed[kind] = (tally.failed[kind] ?? 0) + 1; tell.patch(n, { state, result: words, ask: null }); return result(words, true); };
+        const failed = (words, state = "error") => { tally.failed[kind] = (tally.failed[kind] ?? 0) + 1; tell.patch(n, { state, result: words, ask: null }, rt); return result(words, true); };
+        const askFor = (itemId, resolve) => {
+            rt.asks.set(itemId, resolve);
+            tell.chatStates();
+            const clear = () => { rt.asks.delete(itemId); tell.chatStates(); };
+            return clear;
+        };
+        const toolEnv = {
+            ...h.env,
+            own: target => {
+                const began = chat.items.find(item => item.t === "user")?.at ?? Infinity;
+                const born = fs.statSync(target, { throwIfNoEntry: false })?.birthtimeMs ?? 0;
+                const among = list => (list ?? []).some(p => fold(p) === fold(target));
+                return among(chat.reads) || (born >= began && !among(chat.putBack));
+            },
+            stale: target => changes.stale(target, chat),
+            skill: name => {
+                const skill = skills(h.root).find(s => s.name.toLowerCase() === name.trim().replace(/^\//, "").toLowerCase());
+                if (!skill) throw new Error(`there is no skill named ${name}: the system text lists them`);
+                chat.skills = [...new Set([...(chat.skills ?? []), skill.name])];
+                return sent(skill, "model");
+            },
+        };
         tally.calls[kind] = (tally.calls[kind] ?? 0) + 1;
         if (call.name !== "Write") elsewhere(); // a Write behind it is no next part of the file the last one wrote
         if (signal.aborted) return failed("stopped by the user before it ran", "denied");
@@ -257,11 +281,12 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
             const question = String(call.input.question ?? "").trim(), all = choices(call.input.options), options = all.slice(0, CHOICES);
             if (!question || options.length < 2) return failed("Ask needs a question and 2 to 6 options");
             tally.asked++;
-            tell.patch(n, { state: "asking", ask: { kind: "choose", question, options, multiple: call.input.multiple === true } });
-            const answer = await new Promise(resolve => { h.asks.set(call.id, resolve); signal.addEventListener("abort", () => resolve("deny"), { once: true }); });
-            h.asks.delete(call.id);
+            tell.patch(n, { state: "asking", ask: { kind: "choose", question, options, multiple: call.input.multiple === true } }, rt);
+            let clear;
+            const answer = await new Promise(resolve => { clear = askFor(call.id, resolve); signal.addEventListener("abort", () => resolve("deny"), { once: true }); });
+            clear();
             if (answer === "deny") return failed("The user did not answer. Go on as you think best, or ask in your reply.", "denied");
-            tell.patch(n, { state: "done", ask: null, result: answer });
+            tell.patch(n, { state: "done", ask: null, result: answer }, rt);
             return result(`The user's answer: ${answer}` + (all.length > CHOICES ? ` (they were shown the first ${CHOICES} of ${all.length} options)` : ""));
         }
         // A background command when as many run as may (host/jobs.mjs): refused before the person is asked.
@@ -274,18 +299,19 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
             const goal = own ? offer.target(call.name, call.input) : null, mine = (call.name === "Look" || call.name === "Show") && { mine: await h.mine(call.input) };
             let need;
             try {
-                need = own ? goal && decide("MCP", { server: goal.server, tool: goal.tool, arguments: goal.args }, { ...h.allowed, tools: mcp.allowedHere(), always: mcp.always() })
-                    : decide(call.name, call.input, { ...h.allowed, output: h.jobs?.place(h.chat.id), ...mine });
+                need = own ? goal && decide("MCP", { server: goal.server, tool: goal.tool, arguments: goal.args }, { ...h.allowed, tools: mcp.allowedHere(chat.id), always: mcp.always() })
+                    : decide(call.name, call.input, { ...h.allowed, output: h.jobs?.place(chat.id), ...mine });
             } catch (e) {
                 // Never allowed, and so refused before the tool runs. Of a Write the tool has more to say, and keeps the content
                 // (tools/files.mjs): without it a file sent to a path with one folder's name wrong was written again whole.
-                throw call.name === "Write" ? misplaced(file(call.input), call.input.content, e, { chat: h.chat.id, cut: String(call.input.cut_by_limit ?? "") }) : e;
+                throw call.name === "Write" ? misplaced(file(call.input), call.input.content, e, { chat: chat.id, cut: String(call.input.cut_by_limit ?? "") }) : e;
             }
             if (need) {
                 tally.asked++;
-                tell.patch(n, { state: "asking", ask: need });
-                const answer = await new Promise(resolve => { h.asks.set(call.id, resolve); signal.addEventListener("abort", () => resolve("deny"), { once: true }); });
-                h.asks.delete(call.id);
+                tell.patch(n, { state: "asking", ask: need }, rt);
+                let clear;
+                const answer = await new Promise(resolve => { clear = askFor(call.id, resolve); signal.addEventListener("abort", () => resolve("deny"), { once: true }); });
+                clear();
                 if (answer === "deny") {
                     tally.denied++;
                     return failed("The user did not allow this. Do not try to do it another way: go on without it, or ask them.", "denied");
@@ -294,13 +320,13 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
                 const a = h.allowed;
                 if (answer === "session" && need.session) need.kind === "command" ? a.commands.add(need.key) : need.kind === "tool" ? a.calls.add(need.key)
                     : need.kind === "site" ? a.sites.add(need.key) : need.kind === "read" ? a.folders.push(need.key) : (a.write = true);
-                if (need.kind === "tool" && answer === "chat") mcp.allowHere(need.each); // a server's tool, with any arguments, in this conversation
+                if (need.kind === "tool" && answer === "chat") mcp.allowHere(need.each, chat.id); // a server's tool, with any arguments, in this conversation
                 if (need.kind === "tool" && answer === "always") mcp.allowAlways(need.each); // and in every one, until the person takes it back
             }
             // Before a write or an edit: the file as it is, for its undo and the pane's Changes; the file's path in the
             // folder goes to the row, which opens it in the pane (changes.mjs).
             const kept = own ? null : changes.before(call);
-            tell.patch(n, { state: "running", ask: null, ...(kept?.file && { file: kept.file }) });
+            tell.patch(n, { state: "running", ask: null, ...(kept?.file && { file: kept.file }) }, rt);
             let out;
             if (own && goal) {
                 // The server's tool, started again first where it has ended (mcp-link.mjs): its text, and its pictures where
@@ -310,28 +336,29 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
                 out = { text: done.text, pictures: done.pictures };
             } else if (own) out = offer.local(call.name, call.input); // a search or a description: nothing is called
             else {
-                if (call.name === "Bash") h.left.runs(h.chat.id);
+                if (call.name === "Bash") h.left.runs(chat.id);
                 const subEnv = call.name === "Agent" ? {
                     onProgress: (text, sub) => {
-                        const idx = h.chat.items.findIndex(item => item.id === call.id);
-                        if (idx >= 0) tell.patch(idx, sub ? { result: text, sub } : { result: text });
+                        const idx = chat.items.findIndex(item => item.id === call.id);
+                        if (idx >= 0) tell.patch(idx, sub ? { result: text, sub } : { result: text }, rt);
                     },
                     runSubTool: async (name, input, subSignal) => {
                         if (!["Read", "Write", "Edit", "Glob", "Grep"].includes(name)) throw new Error(`tool ${name} not available in sub-agent`);
-                        const need = decide(name, input, { ...h.allowed, output: h.jobs?.place(h.chat.id) });
+                        const need = decide(name, input, { ...h.allowed, output: h.jobs?.place(chat.id) });
                         const subCall = { id: `${call.id}-sub-${++subAskSeq}`, name, input };
                         let askN = -1;
                         if (need) {
                             tally.asked++;
-                            askN = tell.add({ t: "tool", id: subCall.id, name, input, state: "asking", ask: { ...need, from: "sub-agent" } });
+                            askN = tell.add({ t: "tool", id: subCall.id, name, input, state: "asking", ask: { ...need, from: "sub-agent" } }, rt);
+                            let clear;
                             const answer = await new Promise(resolve => {
-                                h.asks.set(subCall.id, resolve);
+                                clear = askFor(subCall.id, resolve);
                                 subSignal?.addEventListener("abort", () => resolve("deny"), { once: true });
                             });
-                            h.asks.delete(subCall.id);
+                            clear();
                             if (answer === "deny") {
                                 tally.denied++;
-                                tell.patch(askN, { state: "denied", ask: null, result: "The user did not allow this sub-agent call." });
+                                tell.patch(askN, { state: "denied", ask: null, result: "The user did not allow this sub-agent call." }, rt);
                                 throw new Error("The user did not allow this. Do not try another way.");
                             }
                             if (answer === "all") allow(true);
@@ -340,27 +367,27 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
                                 : need.kind === "site" ? a.sites.add(need.key) : need.kind === "read" ? a.folders.push(need.key) : (a.write = true);
                         }
                         const keptSub = changes.before(subCall);
-                        if (askN >= 0) tell.patch(askN, { state: "running", ask: null, ...(keptSub?.file && { file: keptSub.file }) });
+                        if (askN >= 0) tell.patch(askN, { state: "running", ask: null, ...(keptSub?.file && { file: keptSub.file }) }, rt);
                         try {
-                            const r = await TOOLS[name].run(input, { ...h.env, signal: subSignal ?? signal, chat: h.chat.id, call: subCall.id });
+                            const r = await TOOLS[name].run(input, { ...toolEnv, signal: subSignal ?? signal, chat: chat.id, call: subCall.id });
                             const text = typeof r === "string" ? r : r.text;
                             const diff = typeof r === "string" ? undefined : r.diff;
-                            const undo = !!keptSub && changes.after(subCall, keptSub);
-                            if (askN >= 0) tell.patch(askN, { state: "done", result: text, ...(diff && { diff }), ...(undo && { undo: true }) });
+                            const undo = !!keptSub && changes.after(subCall, keptSub, rt);
+                            if (askN >= 0) tell.patch(askN, { state: "done", result: text, ...(diff && { diff }), ...(undo && { undo: true }) }, rt);
                             return text;
                         } catch (err) {
-                            if (askN >= 0) tell.patch(askN, { state: "error", result: String(err?.message ?? err) });
+                            if (askN >= 0) tell.patch(askN, { state: "error", result: String(err?.message ?? err) }, rt);
                             throw err;
                         }
                     },
                 } : {};
-                out = await TOOLS[call.name].run(call.input, { ...h.env, ...subEnv, signal, chat: h.chat.id, call: call.id });
+                out = await TOOLS[call.name].run(call.input, { ...toolEnv, ...subEnv, signal, chat: chat.id, call: call.id });
             }
             const { text, pictures = [], diff, show, after, sub } = typeof out === "string" ? { text: out } : out;
-            const undo = !!kept && changes.after(call, kept);
-            if (show) { reply.shown = true; tell.emit({ type: "show", show }); } // the page opens it beside the chat, without taking the focus
+            const undo = !!kept && changes.after(call, kept, rt);
+            if (show) { reply.shown = true; if (chat.id === h.chat.id) tell.emit({ type: "show", show }); } // the page opens it beside the chat, without taking the focus
             const words = after ? text + await after : text; // what a tool learns once its work is done: of a page shown, what went wrong as it loaded (tools/show.mjs)
-            tell.patch(n, { state: "done", result: words, ...(sub && { sub }), ...(diff && { diff }), ...(pictures.length && { pictures: pictures.map(p => p.source) }), ...(undo && { undo: true }) });
+            tell.patch(n, { state: "done", result: words, ...(sub && { sub }), ...(diff && { diff }), ...(pictures.length && { pictures: pictures.map(p => p.source) }), ...(undo && { undo: true }) }, rt);
             return result(pictures.length ? [{ type: "text", text: words }, ...pictures] : words);
         } catch (e) {
             return failed(wordsOf(e, file(call.input)));
@@ -370,52 +397,52 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
     /** A turn: replies and the calls they make, until a reply makes none, the person stops it, or something fails. `dropped`,
      *  where the message is sent again (message.mjs): resolves once the background commands of the reply dropped have ended,
      *  so that this one can start them anew at the same ports. */
-    async function turn(dropped) {
-        const signal = (h.abort = new AbortController()).signal, t0 = Date.now(), first = h.chat.items.length; // the turn's items begin there
-        const tally = (h.tally = { since: t0, requests: 0, written: 0, wrote: 0, calls: {}, failed: {}, asked: 0, denied: 0, compactions: 0, sheds: 0 });
-        h.effort = h.opts.effort; // the turn's own to its end: another one chosen meanwhile is the next message's, since each model's prompt begins with it and would be read again
-        tell.told();
-        tell.working(true);
+    async function turn(dropped, rt = h.activeRt()) {
+        const chat = rt.chat, signal = (rt.abort = new AbortController()).signal, t0 = Date.now(), first = chat.items.length; // the turn's items begin there
+        const tally = (rt.tally = { since: t0, requests: 0, written: 0, wrote: 0, calls: {}, failed: {}, asked: 0, denied: 0, compactions: 0, sheds: 0 });
+        rt.effort = h.opts.effort; // the turn's own to its end: another one chosen meanwhile is the next message's, since each model's prompt begins with it and would be read again
+        tell.told(rt);
+        tell.working(true, rt);
         elsewhere();
         try {
             await dropped;
-            await h.left.clear(); // what other conversations left running, where this one begins
-            await mcp.prepare(signal); // the MCP servers switched on: started where they are not running, and what is offered of them
+            await h.left.clear(rt); // what other conversations left running, where this one begins
+            await mcp.prepare(signal, rt); // the MCP servers switched on: started where they are not running, and what is offered of them
             h.resystem?.(); // a skill installed since the last turn, where the model is told of them (start.mjs)
             if (signal.aborted) throw new Error("stopped");
             for (let cuts = 0, waitedSubs = 0; ;) {
-                const room = await fit(signal), content = [];
+                const room = await fit(signal, rt), content = [];
                 let stop;
                 try {
-                    stop = await stream({ ...link.base(), max_tokens: room }, signal, content);
+                    stop = await stream({ ...link.base(rt), max_tokens: room }, signal, content, undefined, rt);
                 } catch (e) {
                     // A reply that ended half-way keeps what it said; a call it had begun is not run.
                     const said = content.filter(b => b && b.type !== "tool_use" && (b.text || b.thinking));
-                    if (said.length) push("assistant", said.map(b => (b.type === "text" ? { type: "text", text: b.text } : { type: "thinking", thinking: b.thinking, signature: b.signature ?? "" })));
-                    h.chat.items.forEach((item, n) => item.t === "tool" && ["writing", "waiting"].includes(item.state) && tell.patch(n, { state: "denied", result: "not run: the reply ended before the call was whole", json: null }));
+                    if (said.length) push("assistant", said.map(b => (b.type === "text" ? { type: "text", text: b.text } : { type: "thinking", thinking: b.thinking, signature: b.signature ?? "" })), rt);
+                    chat.items.forEach((item, n) => item.t === "tool" && ["writing", "waiting"].includes(item.state) && tell.patch(n, { state: "denied", result: "not run: the reply ended before the call was whole", json: null }, rt));
                     // The engine ended while it read the prompt, and the app starts it again by itself (app.mjs, `comesBack`): the same request goes to that one.
                     if (!content.length && broke(e) && await h.app?.comesBack(signal)) continue;
                     throw e;
                 }
                 const said = content.filter(Boolean).map(b => (b.type === "tool_use" ? { type: "tool_use", id: b.id, name: b.name, input: b.input }
                     : b.type === "text" ? { type: "text", text: b.text } : { type: "thinking", thinking: b.thinking ?? "", signature: b.signature ?? "" }));
-                if (said.length) push("assistant", said);
+                if (said.length) push("assistant", said, rt);
                 const calls = content.filter(b => b?.type === "tool_use");
                 if (!calls.length) {
-                    const activeSubs = h.subagents?.runningFor(h.chat.id) ?? [];
+                    const activeSubs = h.subagents?.runningFor(chat.id) ?? [];
                     if (activeSubs.length && !signal.aborted && waitedSubs < 3) {
                         waitedSubs++;
-                        const waitN = tell.add({ t: "note", kind: "sub", state: "running", text: `Waiting for ${activeSubs.length} background sub-agent${activeSubs.length === 1 ? "" : "s"} to finish…` });
-                        await h.subagents.waitAll(h.chat.id, signal);
-                        if (signal.aborted) { tell.patch(waitN, { state: "done", text: "Stopped while waiting for sub-agents." }); throw new Error("stopped"); }
-                        const doneText = h.subagents.told(h.chat.id) || "All background sub-agents finished.";
-                        tell.patch(waitN, { state: "done", text: "Background sub-agents finished." });
-                        push("user", [{ type: "text", text: doneText }]);
-                        chats.save();
+                        const waitN = tell.add({ t: "note", kind: "sub", state: "running", text: `Waiting for ${activeSubs.length} background sub-agent${activeSubs.length === 1 ? "" : "s"} to finish…` }, rt);
+                        await h.subagents.waitAll(chat.id, signal);
+                        if (signal.aborted) { tell.patch(waitN, { state: "done", text: "Stopped while waiting for sub-agents." }, rt); throw new Error("stopped"); }
+                        const doneText = h.subagents.told(chat.id) || "All background sub-agents finished.";
+                        tell.patch(waitN, { state: "done", text: "Background sub-agents finished." }, rt);
+                        push("user", [{ type: "text", text: doneText }], rt);
+                        chats.save(false, chat);
                         continue;
                     }
-                    if (stop === "max_tokens") tell.note("cut", "The reply reached its length limit. Say “go on” to have it continue.");
-                    else if (!said.some(b => b.type === "text")) tell.note("cut", "The model ended its reply without an answer.");
+                    if (stop === "max_tokens") tell.note("cut", "The reply reached its length limit. Say “go on” to have it continue.", rt);
+                    else if (!said.some(b => b.type === "text")) tell.note("cut", "The model ended its reply without an answer.", rt);
                     break;
                 }
                 // The reply's calls, in their order. Calls that only read and need no question, side by side, run together:
@@ -423,58 +450,58 @@ export function turns(h, { tell, chats, link, mcp, keep, changes }) {
                 // of 73 replies made 2 to 4 calls, 4 of them 2 to 4 WebFetches and nothing else). What writes, runs a command or is asked
                 // about keeps its place: it starts when the calls before it have ended.
                 const results = [], reply = {};
-                const free = call => { try { return TOGETHER.has(call.name) && !call.bad && decide(call.name, call.input, { ...h.allowed, output: h.jobs?.place(h.chat.id) }) === null; } catch { return false; } };
+                const free = call => { try { return TOGETHER.has(call.name) && !call.bad && decide(call.name, call.input, { ...h.allowed, output: h.jobs?.place(chat.id) }) === null; } catch { return false; } };
                 for (let i = 0, j; i < calls.length; i = j) {
                     for (j = i + 1; free(calls[i]) && j < calls.length && free(calls[j]);) j++;
-                    results.push(...await Promise.all(calls.slice(i, j).map(call => act(call, signal, stop === "max_tokens" && call === calls.at(-1), reply))));
+                    results.push(...await Promise.all(calls.slice(i, j).map(call => act(call, signal, stop === "max_tokens" && call === calls.at(-1), reply, rt))));
                 }
                 // Background jobs & sub-agents that ended since the model was last told: append to this step's last result.
-                const ended = [h.jobs?.told(h.chat.id), h.subagents?.told(h.chat.id)].filter(Boolean).join("\n\n");
+                const ended = [h.jobs?.told(chat.id), h.subagents?.told(chat.id)].filter(Boolean).join("\n\n");
                 if (ended) { const r = results.at(-1); r.content = typeof r.content === "string" ? `${r.content}${r.content.endsWith("\n") ? "\n" : "\n\n"}${ended}` : [...r.content, { type: "text", text: ended }]; }
-                push("user", results);
-                chats.save();
+                push("user", results, rt);
+                chats.save(false, chat);
                 if (signal.aborted) throw new Error("stopped");
                 if ((cuts = stop === "max_tokens" ? cuts + 1 : 0) === 3) throw new Error("Three replies in a row reached the length limit inside a call. Ask for smaller steps.");
             }
         } catch (e) {
             tally.how = signal.aborted ? "stopped" : "failed";
-            if (signal.aborted) tell.note("stopped", "Stopped.");
+            if (signal.aborted) tell.note("stopped", "Stopped.", rt);
             else {
                 const detail = beneath(e);
                 const protoErr = /HPE_|HTTP\/1\.1 protocol/i.test(detail);
                 h.log(`turn: it failed (${detail})`);
                 tell.note("error", protoErr
                     ? `The engine sent a malformed HTTP stream (${detail}). Sub-agents launched in this turn were stopped.`
-                    : broke(e) ? `The engine does not answer. If it has stopped, ${h.app ? "start it again on the Engine screen" : "close this window and launch again"}.` : e.message);
+                    : broke(e) ? `The engine does not answer. If it has stopped, ${h.app ? "start it again on the Engine screen" : "close this window and launch again"}.` : e.message, rt);
             }
-            if (h.subagents?.runningFor(h.chat.id).length) {
-                await h.subagents.stopChat(h.chat.id, h.engine?.origin);
+            if (h.subagents?.runningFor(chat.id).length) {
+                await h.subagents.stopChat(chat.id, h.engine?.origin);
             }
         } finally {
             // The turn's end, whatever comes of its last save or its lines: the host is no longer busy, and the next
             // message, Stop and New conversation work (a save that fails is the page's note: chats.mjs).
             try {
-                if (h.settle) settled({});
+                if (rt.settle) settled({}, rt);
                 // A reply stopped half-way has no usage: what the engine's log said of it last is what it wrote.
                 const live = h.status.live();
-                if (h.flying && live.id === h.flying.id) tally.written += live.written;
-                if (h.flying?.begun) tally.wrote += Date.now() - h.flying.begun;
-                h.flying = null;
+                if (rt.flying && live.id === rt.flying.id) tally.written += live.written;
+                if (rt.flying?.begun) tally.wrote += Date.now() - rt.flying.begun;
+                rt.flying = null;
                 [tally.how, tally.took] = [tally.how ?? "done", Date.now() - t0];
                 const calls = Object.entries(tally.calls).map(([name, times]) => `${name} ${times}${tally.failed[name] ? ` (${tally.failed[name]} failed)` : ""}`).join(", ") || "none";
                 const line = `turn: ${tally.requests} requests, ${tally.written} tokens written in ${(tally.wrote / 1000).toFixed(1)} s, calls: ${calls}; ${tally.asked} asked, `
-                    + `${tally.denied} denied, ${tally.compactions} compactions, ${tally.sheds} sheds, ${h.used} tokens held, ${(tally.took / 1000).toFixed(1)} s${dropped ? "; the message was sent again, the reply before this one dropped" : ""}`;
+                    + `${tally.denied} denied, ${tally.compactions} compactions, ${tally.sheds} sheds, ${rt.used} tokens held, ${(tally.took / 1000).toFixed(1)} s${dropped ? "; the message was sent again, the reply before this one dropped" : ""}`;
                 h.log(line);
                 keep?.take(line + "\n"); // and in the conversation's log, among the engine's lines (chat-log.mjs)
                 // The turn's end on its last item, which the page shows under it: when it ended, how long it took, and the tokens
                 // its replies wrote in how long, for their speed. Kept with the conversation.
-                if (h.chat.items.length > first) tell.patch(h.chat.items.length - 1, { end: { at: Date.now(), took: tally.took, written: tally.written, wrote: tally.wrote } });
-                chats.save();
+                if (chat.items.length > first) tell.patch(chat.items.length - 1, { end: { at: Date.now(), took: tally.took, written: tally.written, wrote: tally.wrote } }, rt);
+                chats.save(false, chat);
             } finally {
-                h.abort = h.effort = null;
-                try { tell.told(); } catch {} // before the end of `busy`, so that the page's line goes from the turn's story straight to its last words
-                tell.working(false);
-                if (!signal.aborted) setImmediate(() => h.drainQueue?.());
+                rt.abort = rt.effort = null;
+                try { tell.told(rt); } catch {} // before the end of `busy`, so that the page's line goes from the turn's story straight to its last words
+                tell.working(false, rt);
+                if (!signal.aborted) setImmediate(() => h.drainQueue?.(chat.id));
             }
         }
     }
