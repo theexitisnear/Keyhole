@@ -250,6 +250,30 @@ pub trait Model {
     fn supports_multislot(&self) -> bool {
         false
     }
+
+    fn multislot_slots(&self) -> usize {
+        0
+    }
+
+    fn multislot_slot_pos(&self, _slot: usize) -> Option<usize> {
+        None
+    }
+
+    fn multislot_reset_slot(&mut self, _slot: usize, _base_pos: usize, _cap: usize) -> io::Result<()> {
+        Err(refused())
+    }
+
+    fn multislot_fork_slot_live(&mut self, _parent_slot: usize, _child_slot: usize, _child_base_pos: usize, _child_cap: usize) -> io::Result<()> {
+        Err(refused())
+    }
+
+    fn multislot_prefill(&mut self, _slots: &[usize], _prompts: &[&[u32]]) -> io::Result<()> {
+        Err(refused())
+    }
+
+    fn multislot_step_argmax(&mut self, _slots: &[usize], _tokens: &[u32]) -> io::Result<Vec<u32>> {
+        Err(refused())
+    }
 }
 
 /// The error of what a model has not, where it was asked for all the same.

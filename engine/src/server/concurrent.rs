@@ -470,6 +470,517 @@ impl Coordinator {
     }
 }
 
+struct LiveSlot {
+    id: u64,
+    slot: usize,
+    api: super::Api,
+    stream: bool,
+    sock: std::net::TcpStream,
+    req_id: String,
+    created: usize,
+    hints: KeyholeHints,
+    parent_id: Option<u64>,
+    cow_tokens: usize,
+    cap: usize,
+    prompt: Vec<u32>,
+    pending_pp: Vec<u32>,
+    last_token: Option<u32>,
+    generated: usize,
+    max_tokens: usize,
+    utf8_buf: Vec<u8>,
+    full_text: String,
+    prefilled: bool,
+    arrived_at: Instant,
+    started_tg: Option<Instant>,
+}
+
+fn write_valid_utf8(buf: &mut Vec<u8>) -> String {
+    let valid = match std::str::from_utf8(buf) {
+        Ok(_) => buf.len(),
+        Err(e) => e.valid_up_to(),
+    };
+    if valid == 0 {
+        return String::new();
+    }
+    let out = String::from_utf8_lossy(&buf[..valid]).into_owned();
+    buf.drain(..valid);
+    out
+}
+
+fn write_sse_head(s: &mut std::net::TcpStream, slot_id: u64) -> std::io::Result<()> {
+    use std::io::Write;
+    write!(
+        s,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Keyhole-Slot-Id: {slot_id}\r\nConnection: close\r\n\r\n"
+    )
+}
+
+fn write_sse_delta(ls: &mut LiveSlot, model_name: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    if text.is_empty() || !ls.stream {
+        return Ok(());
+    }
+    match ls.api {
+        super::Api::Chat => {
+            let chunk = object([
+                ("id", ls.req_id.as_str().into()),
+                ("object", "chat.completion.chunk".into()),
+                ("created", ls.created.into()),
+                ("model", model_name.into()),
+                (
+                    "choices",
+                    Json::Array(vec![object([
+                        ("index", 0usize.into()),
+                        ("delta", object([("content", text.into())])),
+                        ("finish_reason", Json::Null),
+                    ])]),
+                ),
+            ]);
+            write!(ls.sock, "data: {chunk}\n\n")
+        }
+        super::Api::Messages => {
+            let ev = object([
+                ("type", "content_block_delta".into()),
+                ("index", 0usize.into()),
+                (
+                    "delta",
+                    object([("type", "text_delta".into()), ("text", text.into())]),
+                ),
+            ]);
+            write!(ls.sock, "event: content_block_delta\ndata: {ev}\n\n")
+        }
+    }
+}
+
+fn write_slot_finish(ls: &mut LiveSlot, model_name: &str, reason: &str) {
+    use std::io::Write;
+    let rem = String::from_utf8_lossy(&ls.utf8_buf).into_owned();
+    ls.utf8_buf.clear();
+    if !rem.is_empty() {
+        ls.full_text.push_str(&rem);
+        let _ = write_sse_delta(ls, model_name, &rem);
+    }
+    if ls.stream {
+        match ls.api {
+            super::Api::Chat => {
+                let chunk = object([
+                    ("id", ls.req_id.as_str().into()),
+                    ("object", "chat.completion.chunk".into()),
+                    ("created", ls.created.into()),
+                    ("model", model_name.into()),
+                    (
+                        "choices",
+                        Json::Array(vec![object([
+                            ("index", 0usize.into()),
+                            ("delta", object([])),
+                            ("finish_reason", reason.into()),
+                        ])]),
+                    ),
+                ]);
+                let _ = write!(ls.sock, "data: {chunk}\n\ndata: [DONE]\n\n");
+            }
+            super::Api::Messages => {
+                let stop_ev = object([("type", "content_block_stop".into()), ("index", 0usize.into())]);
+                let delta_ev = object([
+                    ("type", "message_delta".into()),
+                    (
+                        "delta",
+                        object([
+                            ("stop_reason", if reason == "length" { "max_tokens" } else { "end_turn" }.into()),
+                            ("stop_sequence", Json::Null),
+                        ]),
+                    ),
+                    ("usage", object([("output_tokens", ls.generated.into())])),
+                ]);
+                let _ = write!(
+                    ls.sock,
+                    "event: content_block_stop\ndata: {stop_ev}\n\nevent: message_delta\ndata: {delta_ev}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+                );
+            }
+        }
+    } else {
+        let body = match ls.api {
+            super::Api::Chat => object([
+                ("id", ls.req_id.as_str().into()),
+                ("object", "chat.completion".into()),
+                ("created", ls.created.into()),
+                ("model", model_name.into()),
+                (
+                    "choices",
+                    Json::Array(vec![object([
+                        ("index", 0usize.into()),
+                        (
+                            "message",
+                            object([("role", "assistant".into()), ("content", ls.full_text.as_str().into())]),
+                        ),
+                        ("finish_reason", reason.into()),
+                    ])]),
+                ),
+                (
+                    "usage",
+                    object([
+                        ("prompt_tokens", ls.prompt.len().into()),
+                        ("completion_tokens", ls.generated.into()),
+                        ("total_tokens", (ls.prompt.len() + ls.generated).into()),
+                    ]),
+                ),
+            ]),
+            super::Api::Messages => object([
+                ("id", ls.req_id.as_str().into()),
+                ("type", "message".into()),
+                ("role", "assistant".into()),
+                ("model", model_name.into()),
+                (
+                    "content",
+                    Json::Array(vec![object([("type", "text".into()), ("text", ls.full_text.as_str().into())])]),
+                ),
+                ("stop_reason", if reason == "length" { "max_tokens" } else { "end_turn" }.into()),
+                (
+                    "usage",
+                    object([
+                        ("input_tokens", ls.prompt.len().into()),
+                        ("output_tokens", ls.generated.into()),
+                    ]),
+                ),
+            ]),
+        };
+        let extra = format!("X-Keyhole-Slot-Id: {}\r\n", ls.id);
+        let _ = super::http::reply_with(&ls.sock, 200, &extra, &body.to_string(), false);
+    }
+}
+
+impl super::Server {
+    /// Continuous multi-slot HTTP/SSE loop enabled when `KEYHOLE_AGENTS >= 2` on a model that
+    /// reports `supports_multislot() == true` (currently `qwen4`). Keeps `GET /v1/slots`,
+    /// `POST /v1/slots/{id}/cancel`, `POST /v1/slots/{id}/park`, `X-Keyhole-*` hints, and
+    /// per-slot disconnect isolation live across concurrent clients.
+    pub(super) fn run_concurrent(&mut self, door: super::door::Door) -> std::io::Result<()> {
+        let n_slots = self.m.multislot_slots();
+        let ctx = self.m.ctx();
+        let slot_cap = (ctx / n_slots.max(1)) & !3;
+        let mut free_slots: Vec<usize> = (0..n_slots).rev().collect();
+        let mut active: Vec<LiveSlot> = Vec::with_capacity(n_slots);
+        let mut next_id: u64 = 1;
+        let mut last_snap = Instant::now();
+        let mut agg_tokens = 0usize;
+        let mut agg_secs = 0.0f64;
+        let stops = self.format.stops(&self.tok);
+        let coalesce = DEFAULT_COALESCE_FAST;
+
+        let push_snap = |slots_reg: &SlotRegistry, m: &dyn crate::model::Model, active: &[LiveSlot], agg_tok_s: f64| {
+            let infos: Vec<SlotInfo> = active
+                .iter()
+                .map(|ls| {
+                    let role = if ls.hints.ephemeral {
+                        "side"
+                    } else if ls.slot == 0 {
+                        "main"
+                    } else {
+                        "sub"
+                    };
+                    let state = if ls.prefilled { "writing" } else { "reading" };
+                    let tok_s = ls
+                        .started_tg
+                        .map_or(0.0, |t0| ls.generated as f64 / t0.elapsed().as_secs_f64().max(1e-3));
+                    let pos = m.multislot_slot_pos(ls.slot).unwrap_or(ls.prompt.len());
+                    SlotInfo {
+                        id: ls.id,
+                        role: role.to_string(),
+                        state: state.to_string(),
+                        pos,
+                        max_ctx: ls.cap,
+                        tok_s,
+                        parent_id: ls.parent_id,
+                        cow_tokens: ls.cow_tokens,
+                        lookup_hits: 0,
+                        eta_s: 0.0,
+                        reason: String::new(),
+                    }
+                })
+                .collect();
+            slots_reg.update(SlotSnapshot {
+                agg_tok_s,
+                solo_ref_tok_s: 0.0,
+                vram_experts_pct: 0.0,
+                vram_slots_mb: 0.0,
+                slots: infos,
+            });
+        };
+
+        eprintln!("  multi-agent concurrent loop: {n_slots} slots, up to {slot_cap} tokens/slot (GET /v1/slots)");
+        loop {
+            // Drain external cancel/park actions requested via POST /v1/slots/{id}/cancel|park.
+            for (id, action) in door.slots().drain_actions() {
+                if let Some(idx) = active.iter().position(|ls| ls.id == id) {
+                    let mut ls = active.remove(idx);
+                    let reason = if action == "park" { "stop" } else { "stop" };
+                    write_slot_finish(&mut ls, &self.name, reason);
+                    free_slots.push(ls.slot);
+                }
+            }
+
+            // Pull waiting HTTP requests without blocking when slots are active.
+            let incoming = if active.is_empty() {
+                door.set_busy(false);
+                Some(door.next())
+            } else {
+                door.try_next()
+            };
+            if let Some(asked) = incoming {
+                door.set_busy(true);
+                match asked.to {
+                    super::door::To::Count => {
+                        let client = asked.client();
+                        let _ = self.count_tokens(&client, &asked.body);
+                        continue;
+                    }
+                    super::door::To::Forget => {
+                        let (status, said) = self.forget(&asked.body);
+                        let _ = super::http::reply(&asked.s, status, &said);
+                        continue;
+                    }
+                    super::door::To::Saved => {
+                        let (status, said) = self.saved(&asked.body);
+                        let _ = super::http::reply(&asked.s, status, &said);
+                        continue;
+                    }
+                    super::door::To::Chat | super::door::To::Messages => {
+                        let api = if asked.to == super::door::To::Chat { super::Api::Chat } else { super::Api::Messages };
+                        let client = asked.client();
+                        let (b, _) = match self.looked(client.s, &asked.body) {
+                            Ok(v) => v,
+                            Err(Some((_, msg))) => {
+                                let _ = client.refuse(&msg.into());
+                                continue;
+                            }
+                            Err(None) => continue,
+                        };
+                        let r = match super::request::judged(api, self.read(&b, super::request::prompt), &b, &self.tok, slot_cap) {
+                            Ok(v) => v,
+                            Err((_, why)) => {
+                                let _ = client.refuse(&why);
+                                continue;
+                            }
+                        };
+                        let Some(slot) = free_slots.pop() else {
+                            let _ = client.refuse(&super::wire::Refusal::new(503, "all concurrent agent slots are busy"));
+                            continue;
+                        };
+                        let id = next_id;
+                        next_id += 1;
+                        self.served += 1;
+                        let req_id = super::request_id(api, self.start, self.served);
+                        let created = super::http::now();
+                        let cap = asked.hints.max_ctx.map_or(slot_cap, |m| m.min(slot_cap)) & !3;
+                        let base_pos = slot * slot_cap;
+
+                        // Live fork from an active parent slot when X-Keyhole-Parent + X-Keyhole-Fork: live match prefix.
+                        let mut parent_id = None;
+                        let mut cow_tokens = 0usize;
+                        let mut delta_start = 0usize;
+                        if asked.hints.fork == ForkMode::Live {
+                            if let Some(pref) = asked.hints.parent.as_deref() {
+                                let parent = if pref == "active" {
+                                    active.first()
+                                } else {
+                                    pref.parse::<u64>().ok().and_then(|pid| active.iter().find(|x| x.id == pid))
+                                };
+                                if let Some(p) = parent {
+                                    if p.prompt.len() <= r.prompt.len()
+                                        && r.prompt.starts_with(&p.prompt)
+                                        && self.m.multislot_fork_slot_live(p.slot, slot, base_pos, cap).is_ok()
+                                    {
+                                        parent_id = Some(p.id);
+                                        cow_tokens = self.m.multislot_slot_pos(p.slot).unwrap_or(p.prompt.len());
+                                        delta_start = p.prompt.len();
+                                    }
+                                }
+                            }
+                        }
+                        if parent_id.is_none() {
+                            if let Err(e) = self.m.multislot_reset_slot(slot, base_pos, cap) {
+                                eprintln!("multislot reset failed for slot {slot}: {e}");
+                                free_slots.push(slot);
+                                continue;
+                            }
+                        }
+                        let mut sock = asked.s;
+                        if r.stream {
+                            if write_sse_head(&mut sock, id).is_err() {
+                                free_slots.push(slot);
+                                continue;
+                            }
+                            if api == super::Api::Messages {
+                                use std::io::Write;
+                                let ms = object([
+                                    ("type", "message_start".into()),
+                                    (
+                                        "message",
+                                        object([
+                                            ("id", req_id.as_str().into()),
+                                            ("type", "message".into()),
+                                            ("role", "assistant".into()),
+                                            ("model", self.name.as_str().into()),
+                                            ("content", Json::Array(vec![])),
+                                            ("stop_reason", Json::Null),
+                                            ("usage", object([("input_tokens", r.prompt.len().into()), ("output_tokens", 0usize.into())])),
+                                        ]),
+                                    ),
+                                ]);
+                                let cb = object([
+                                    ("type", "content_block_start".into()),
+                                    ("index", 0usize.into()),
+                                    ("content_block", object([("type", "text".into()), ("text", "".into())])),
+                                ]);
+                                if write!(sock, "event: message_start\ndata: {ms}\n\nevent: content_block_start\ndata: {cb}\n\n").is_err() {
+                                    free_slots.push(slot);
+                                    continue;
+                                }
+                            }
+                        }
+                        let pending_pp = if delta_start < r.prompt.len() {
+                            r.prompt[delta_start..].to_vec()
+                        } else {
+                            vec![]
+                        };
+                        let max_tokens = r.limit.min(cap.saturating_sub(pending_pp.len()).max(1));
+                        active.push(LiveSlot {
+                            id,
+                            slot,
+                            api,
+                            stream: r.stream,
+                            sock,
+                            req_id,
+                            created,
+                            hints: asked.hints,
+                            parent_id,
+                            cow_tokens,
+                            cap,
+                            prompt: r.prompt,
+                            pending_pp,
+                            last_token: None,
+                            generated: 0,
+                            max_tokens,
+                            utf8_buf: vec![],
+                            full_text: String::new(),
+                            prefilled: false,
+                            arrived_at: Instant::now(),
+                            started_tg: None,
+                        });
+                        // Loop right back to pick up any other already-queued requests before running PP.
+                        continue;
+                    }
+                }
+            }
+
+            if active.is_empty() {
+                push_snap(door.slots(), &*self.m, &active, 0.0);
+                continue;
+            }
+
+            // Coalesced PP flush when no TG slots are running, or coalesce window elapsed.
+            let has_tg = active.iter().any(|ls| ls.prefilled);
+            let flush_pp = active.iter().any(|ls| {
+                !ls.prefilled && (!has_tg || ls.arrived_at.elapsed() >= coalesce)
+            });
+            if flush_pp {
+                let mut pp_slots = Vec::new();
+                let mut pp_slices: Vec<&[u32]> = Vec::new();
+                let mut pp_indices = Vec::new();
+                for (i, ls) in active.iter().enumerate() {
+                    if !ls.prefilled {
+                        let cut = ls.pending_pp.len().saturating_sub(1);
+                        if cut > 0 {
+                            pp_slots.push(ls.slot);
+                            pp_slices.push(&ls.pending_pp[..cut]);
+                        }
+                        pp_indices.push(i);
+                    }
+                }
+                if !pp_slots.is_empty() {
+                    if let Err(e) = self.m.multislot_prefill(&pp_slots, &pp_slices) {
+                        eprintln!("multislot prefill failed: {e}");
+                        for &i in pp_indices.iter().rev() {
+                            let ls = active.remove(i);
+                            free_slots.push(ls.slot);
+                        }
+                        continue;
+                    }
+                }
+                for i in pp_indices {
+                    let ls = &mut active[i];
+                    ls.last_token = ls.pending_pp.last().copied().or_else(|| ls.prompt.last().copied());
+                    ls.pending_pp.clear();
+                    ls.prefilled = true;
+                    ls.started_tg = Some(Instant::now());
+                }
+            }
+
+            // Lockstep TG step across all prefilled slots.
+            let tg_indices: Vec<usize> = active
+                .iter()
+                .enumerate()
+                .filter_map(|(i, ls)| (ls.prefilled && ls.last_token.is_some()).then_some(i))
+                .collect();
+            if tg_indices.is_empty() {
+                continue;
+            }
+            let tg_slots: Vec<usize> = tg_indices.iter().map(|&i| active[i].slot).collect();
+            let tg_toks: Vec<u32> = tg_indices.iter().map(|&i| active[i].last_token.unwrap()).collect();
+            let t_step = Instant::now();
+            let next_toks = match self.m.multislot_step_argmax(&tg_slots, &tg_toks) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("multislot step failed: {e}");
+                    for &i in tg_indices.iter().rev() {
+                        let ls = active.remove(i);
+                        free_slots.push(ls.slot);
+                    }
+                    continue;
+                }
+            };
+            agg_tokens += next_toks.len();
+            agg_secs += t_step.elapsed().as_secs_f64();
+
+            let mut done = Vec::new();
+            for (&i, &tok) in tg_indices.iter().zip(next_toks.iter()) {
+                let ls = &mut active[i];
+                if stops.contains(&tok) {
+                    done.push((i, Some("stop")));
+                    continue;
+                }
+                ls.generated += 1;
+                ls.last_token = Some(tok);
+                ls.utf8_buf.extend_from_slice(&crate::gguf::bytes(&self.vocab, &[tok]));
+                let piece = write_valid_utf8(&mut ls.utf8_buf);
+                if !piece.is_empty() {
+                    ls.full_text.push_str(&piece);
+                    if write_sse_delta(ls, &self.name, &piece).is_err() {
+                        done.push((i, None)); // disconnected client: drop this slot only
+                        continue;
+                    }
+                }
+                if ls.generated >= ls.max_tokens {
+                    done.push((i, Some("length")));
+                }
+            }
+            for (i, finish) in done.into_iter().rev() {
+                let mut ls = active.remove(i);
+                if let Some(reason) = finish {
+                    write_slot_finish(&mut ls, &self.name, reason);
+                }
+                free_slots.push(ls.slot);
+            }
+
+            if last_snap.elapsed() >= Duration::from_millis(250) || active.is_empty() {
+                let agg_tok_s = if agg_secs > 0.0 { agg_tokens as f64 / agg_secs } else { 0.0 };
+                push_snap(door.slots(), &*self.m, &active, agg_tok_s);
+                last_snap = Instant::now();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

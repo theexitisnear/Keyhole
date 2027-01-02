@@ -440,6 +440,9 @@ impl Server {
         self.park_said();
         door.reads(ahead::Reads { tok: self.tok.clone(), format: self.format, sampling: self.sampling, model_sampling: self.model_sampling, vocab: self.m.vocab(), ctx: self.m.ctx(), sheds: self.shed.is_some() });
         door.loaded(self.models(), self.m.tune().word());
+        if self.m.supports_multislot() && self.m.multislot_slots() >= 2 {
+            return self.run_concurrent(door);
+        }
         let mut idle = false; // the context's chat was saved, or found saved, since the last request
         loop {
             // With chats kept on the drive the wait ends too where nobody has asked for a while, and at the engine's end.

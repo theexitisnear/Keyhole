@@ -70,6 +70,7 @@ pub(super) struct Asked {
     pub(super) to: To,
     pub(super) body: Arc<Vec<u8>>, // the thread beside it in the line looks at it too
     pub(super) taken: Instant, // when its connection was taken
+    pub(super) hints: super::concurrent::KeyholeHints, // optional X-Keyhole-* multi-agent hints
     streams: bool,             // the head of its stream went out while it waited
     _held: Hold,               // its body's bytes among those the server holds, until it is dropped
 }
@@ -254,7 +255,6 @@ impl Door {
 
     /// Non-blocking poll for the next request whose client is still connected (used by the
     /// continuous multi-agent loop between ticks).
-    #[allow(dead_code)]
     pub(super) fn try_next(&self) -> Option<Asked> {
         loop {
             let asked = self.served.line.try_first()?;
@@ -262,6 +262,14 @@ impl Door {
                 return Some(live);
             }
         }
+    }
+
+    pub(super) fn slots(&self) -> &super::concurrent::SlotRegistry {
+        &self.served.slots
+    }
+
+    pub(super) fn set_busy(&self, busy: bool) {
+        self.served.busy.store(busy, Relaxed);
     }
 
     /// Waits for the next request for the model; the one before it is done with. A request whose client went away while
@@ -586,7 +594,8 @@ fn answer(s: TcpStream, taken: Instant, served: &Arc<Served>, lan: &Arc<Lan>) {
             return refuse(&Refusal::new(404, format!("no such request: {} {path}. {there}", head.method)), head.api(), "", bare);
         }
     };
+    let hints = super::concurrent::KeyholeHints::from_headers(&head.header_pairs());
     let body = Arc::new(body);
-    let n = served.line.join(Asked { s, to, body: body.clone(), taken, streams: false, _held: hold });
+    let n = served.line.join(Asked { s, to, body: body.clone(), taken, hints, streams: false, _held: hold });
     beside(served, n, to, &body);
 }

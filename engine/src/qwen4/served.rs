@@ -64,6 +64,14 @@ impl Model for Qwen4 {
     fn rows_out(&mut self, plan: &Plan, blocks: std::ops::Range<usize>, put: &mut dyn FnMut(u64, &[u8]) -> io::Result<()>) -> io::Result<()> { Qwen4::rows_out(self, plan, blocks, put) }
     fn state_out(&mut self, serial: Option<u64>, put: &mut dyn FnMut(u64, &[u8]) -> io::Result<()>) -> io::Result<bool> { Qwen4::state_out(self, serial, put) }
     fn take_saved(&mut self, plan: &Plan, states: &[Saved], pictures: &[[usize; 3]], tokens: &[u32], fill: &mut dyn FnMut(Piece, &mut [u8]) -> io::Result<()>) -> io::Result<()> { Qwen4::take_saved(self, plan, states, pictures, tokens, fill) }
+
+    fn supports_multislot(&self) -> bool { true }
+    fn multislot_slots(&self) -> usize { Qwen4::multislot_slots(self) }
+    fn multislot_slot_pos(&self, slot: usize) -> Option<usize> { Qwen4::multislot_state(self, slot).map(|s| s.pos) }
+    fn multislot_reset_slot(&mut self, slot: usize, base_pos: usize, cap: usize) -> io::Result<()> { Qwen4::multislot_reset_slot(self, slot, base_pos, cap) }
+    fn multislot_fork_slot_live(&mut self, parent_slot: usize, child_slot: usize, child_base_pos: usize, child_cap: usize) -> io::Result<()> { Qwen4::multislot_fork_slot_live(self, parent_slot, child_slot, child_base_pos, child_cap) }
+    fn multislot_prefill(&mut self, slots: &[usize], prompts: &[&[u32]]) -> io::Result<()> { Qwen4::multislot_prefill(self, slots, prompts) }
+    fn multislot_step_argmax(&mut self, slots: &[usize], tokens: &[u32]) -> io::Result<Vec<u32>> { Qwen4::multislot_step_argmax(self, slots, tokens) }
 }
 
 #[cfg(test)]

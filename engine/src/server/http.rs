@@ -318,6 +318,13 @@ impl Head {
         self.headers.iter().find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim()))
     }
 
+    pub(super) fn header_pairs(&self) -> Vec<(String, String)> {
+        self.headers
+            .iter()
+            .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+            .collect()
+    }
+
     /// The API it asks by, in whose shape it is refused: Anthropic's where its path is of that API or it names that API's
     /// version, as every client of it does; else OpenAI's.
     pub(super) fn api(&self) -> Api {
